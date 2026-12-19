@@ -1,0 +1,25 @@
+[package]
+name = "codet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core_editor = { path = "../core_editor" }
+syntax = { path = "../syntax" }
+lsp_client = { path = "../lsp_client" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.31"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+notify.workspace = true
+dirs.workspace = true
+rfd = "0.15"
+portable-pty = "0.9"
+which = "7"
+parking_lot.workspace = true
+crossbeam-channel.workspace = true

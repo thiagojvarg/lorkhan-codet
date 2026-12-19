@@ -1,0 +1,27 @@
+[workspace]
+members = [
+  "crates/core_editor",
+  "crates/lsp_client",
+  "crates/syntax",
+  "crates/app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+ropey = "1.6"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+notify = "7"
+dirs = "6"
+anyhow = "1"
