@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -161,14 +161,41 @@ fn spawn_stderr(stderr: std::process::ChildStderr, tx: Sender<LspEvent>) {
     });
 }
 
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_CONTENT_LENGTH: usize = 64 * 1024 * 1024;
+
+fn read_header_line<R: BufRead>(reader: &mut R) -> Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (chunk_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len() + chunk_len > MAX_HEADER_LINE_BYTES {
+            bail!("LSP header line exceeds {MAX_HEADER_LINE_BYTES} bytes");
+        }
+        line.extend_from_slice(&available[..chunk_len]);
+        reader.consume(chunk_len);
+        if found_newline {
+            break;
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
 fn read_message<R: Read + BufRead>(reader: &mut R) -> Result<Option<Vec<LspMessage>>> {
     let mut content_length: Option<usize> = None;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
+        let Some(line) = read_header_line(reader)? else {
             return Ok(None);
-        }
+        };
         let line_trim = line.trim_end_matches(['\r', '\n']);
         if line_trim.is_empty() {
             break;
@@ -176,7 +203,14 @@ fn read_message<R: Read + BufRead>(reader: &mut R) -> Result<Option<Vec<LspMessa
         if let Some((name, value)) = line_trim.split_once(':')
             && name.trim().eq_ignore_ascii_case("Content-Length")
         {
-            content_length = Some(value.trim().parse()?);
+            let len: usize = value
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid Content-Length"))?;
+            if len > MAX_CONTENT_LENGTH {
+                bail!("LSP Content-Length {len} exceeds {MAX_CONTENT_LENGTH} bytes");
+            }
+            content_length = Some(len);
         }
     }
     let len = content_length.ok_or_else(|| anyhow!("missing Content-Length"))?;
@@ -228,5 +262,23 @@ mod tests {
         let third = read_message(&mut cursor).unwrap().unwrap();
         assert_eq!(third.len(), 2);
         assert!(read_message(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_oversized_frames_and_header_lines() {
+        let mut huge = Cursor::new(format!(
+            "Content-Length: {}\r\n\r\n",
+            MAX_CONTENT_LENGTH + 1
+        ));
+        assert!(read_message(&mut huge).is_err());
+
+        let mut long_header = Cursor::new(format!(
+            "X-Big: {}\r\n\r\n",
+            "a".repeat(MAX_HEADER_LINE_BYTES)
+        ));
+        assert!(read_message(&mut long_header).is_err());
+
+        let mut invalid = Cursor::new("Content-Length: nope\r\n\r\n");
+        assert!(read_message(&mut invalid).is_err());
     }
 }

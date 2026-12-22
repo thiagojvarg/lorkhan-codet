@@ -21,7 +21,7 @@ El resaltado integrado incluye Rust, JavaScript, TypeScript, TSX, Python, C, C++
 
 ## Empezar
 
-Necesitás Rust 1.88 o posterior (la aplicación usa la edición 2024) y las bibliotecas gráficas de tu sistema.
+Necesitás Rust 1.90 o posterior (la aplicación usa la edición 2024) y las bibliotecas gráficas de tu sistema.
 
 En Debian/Ubuntu:
 

@@ -106,7 +106,18 @@ pub fn list_project_files(root: &Path) -> Vec<PathBuf> {
             .stdout
             .split(|&b| b == 0)
             .filter(|part| !part.is_empty())
-            .map(|part| root.join(String::from_utf8_lossy(part).as_ref()))
+            .map(|part| {
+                #[cfg(unix)]
+                {
+                    use std::ffi::OsStr;
+                    use std::os::unix::ffi::OsStrExt;
+                    root.join(Path::new(OsStr::from_bytes(part)))
+                }
+                #[cfg(not(unix))]
+                {
+                    root.join(String::from_utf8_lossy(part).as_ref())
+                }
+            })
             .filter(|path| path.is_file())
             .collect();
         files.sort();
@@ -159,6 +170,35 @@ mod tests {
         assert!(files.iter().any(|p| p.ends_with("visible.txt")));
         assert!(!files.iter().any(|p| p.ends_with("ignored.txt")));
         assert!(!files.iter().any(|p| p.starts_with(root.join("target"))));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_files_preserve_non_utf8_git_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let root = temp_dir("nonutf8");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+        let name = OsString::from_vec(b"raw-\xff.txt".to_vec());
+        fs::write(root.join(&name), "ok").unwrap();
+        let files = list_project_files(&root);
+        assert!(
+            files
+                .iter()
+                .any(|p| p.file_name() == Some(name.as_os_str()))
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

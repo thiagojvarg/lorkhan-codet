@@ -37,6 +37,11 @@ fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result
     let result = (|| {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
         let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -72,22 +77,10 @@ fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result
 }
 
 fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
-    match fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            #[cfg(windows)]
-            if path.exists() {
-                crate::fs_utils::remove_existing(path)?;
-                return fs::rename(tmp, path);
-            }
-            Err(error)
-        }
-    }
-}
-
-#[cfg(windows)]
-fn remove_existing(path: &Path) -> io::Result<()> {
-    fs::remove_file(path)
+    // `fs::rename` replaces the destination on the same filesystem: it uses
+    // rename(2) on Unix and MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows,
+    // so there is no window where the destination has been deleted.
+    fs::rename(tmp, path)
 }
 
 /// Ensure a directory exists and is only accessible by the current user on Unix.
