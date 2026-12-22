@@ -2,9 +2,9 @@
 name = "core_editor"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 ropey.workspace = true
 serde.workspace = true
-thiserror.workspace = true

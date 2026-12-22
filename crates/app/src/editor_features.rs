@@ -134,11 +134,51 @@ pub fn fold_regions(text: &str) -> Vec<FoldRegion> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut stack: Vec<(usize, usize, bool)> = Vec::new();
     let mut regions = Vec::new();
+    let mut in_block_comment = false;
     for (line, content) in lines.iter().enumerate() {
-        if content.trim().is_empty() {
+        let mut code = *content;
+        if in_block_comment {
+            if let Some(idx) = code.find("*/") {
+                in_block_comment = false;
+                code = &code[idx + 2..];
+            } else {
+                continue;
+            }
+        }
+        if let Some(idx) = code.find("/*") {
+            if code[idx + 2..].contains("*/") {
+                code = &code[..idx];
+            } else {
+                in_block_comment = true;
+                code = &code[..idx];
+            }
+        }
+        let trimmed_start = code.trim_start();
+        if trimmed_start.is_empty()
+            || trimmed_start.starts_with("//")
+            || trimmed_start.starts_with('#')
+            || trimmed_start.starts_with('*')
+        {
             continue;
         }
-        let indent = content.chars().take_while(|c| c.is_whitespace()).count();
+        // Ignore trailing line comments when deciding whether the line opens a block.
+        let trimmed_end = if let Some(idx) = code.find("//") {
+            &code[..idx]
+        } else {
+            code
+        };
+        let trimmed_end = if let Some(idx) = trimmed_end.find('#') {
+            &trimmed_end[..idx]
+        } else {
+            trimmed_end
+        };
+        let trimmed_end = trimmed_end.trim_end();
+        if trimmed_end.is_empty() {
+            continue;
+        }
+        // Only treat balanced single-line constructs as fold openers when they
+        // end with an opening delimiter; `foo();` or `let a = [1];` are not.
+        let indent = code.chars().take_while(|c| c.is_whitespace()).count();
         while stack.last().is_some_and(|(_, base, _)| indent <= *base) {
             let (start_line, _, body) = stack.pop().unwrap();
             if body {
@@ -151,10 +191,10 @@ pub fn fold_regions(text: &str) -> Vec<FoldRegion> {
         for (_, _, body) in &mut stack {
             *body = true;
         }
-        if matches!(
-            content.trim_end().chars().last(),
-            Some('{' | '[' | '(' | ':')
-        ) {
+        let last = trimmed_end.chars().last();
+        let opens_block = matches!(last, Some('{' | '[' | '(' | ':'))
+            && !(last == Some(':') && trimmed_end.ends_with("::"));
+        if opens_block {
             stack.push((line, indent, false));
         }
     }
@@ -327,6 +367,16 @@ mod tests {
             "fn f() {\n    hello();\n}\nlast\n"
         );
     }
+    #[test]
+    fn folding_ignores_comments_and_lifetimes() {
+        let source = "// fn fake() {\nfn real() {\n    let s = \"{\";\n}\nlet x = [1, 2];\n";
+        let regions = fold_regions(source);
+        assert!(regions.iter().all(|r| r.start_line != 0));
+        assert!(regions.iter().any(|r| r.start_line == 1 && r.end_line == 3));
+        let regions = fold_regions("/*\nfn fake() {\n*/\nfn real() {\n    x();\n}\n");
+        assert!(regions.iter().all(|r| r.start_line != 1));
+    }
+
     #[test]
     fn bindings_validate_modifiers_and_keys() {
         assert!(parse_binding("Ctrl+Shift+L").is_some());

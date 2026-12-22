@@ -1,3 +1,4 @@
+use crate::fs_utils::write_atomic;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,14 +7,12 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub theme: String,
     pub font_size: f32,
     pub typography_version: u32,
     pub ui_scale: f32,
     pub tab_size: usize,
     pub autosave_seconds: u64,
     pub autosave: bool,
-    pub format_on_save: bool, // manual by default (false)
     pub restore_session: bool,
     pub line_numbers: bool,
     pub highlight_current_line: bool,
@@ -77,14 +76,13 @@ impl Default for LspConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: "dark".into(),
             font_size: 17.0,
             typography_version: 1,
             ui_scale: 1.0,
             tab_size: 4,
             autosave_seconds: 2,
-            autosave: true,
-            format_on_save: false,
+            // Safer default for a beta: only write to disk on explicit request.
+            autosave: false,
             restore_session: true,
             line_numbers: true,
             highlight_current_line: true,
@@ -107,37 +105,73 @@ impl Config {
             .join("config.toml")
     }
 
-    pub fn load() -> Self {
+    /// Returns the loaded config and an error message when the existing file
+    /// could not be read or parsed. Callers must not silently overwrite a
+    /// config file after a failed load.
+    pub fn load_with_error() -> (Self, Option<String>) {
         let path = Self::path();
-        if let Ok(s) = fs::read_to_string(&path) {
-            Self::from_toml(&s).unwrap_or_default()
-        } else {
-            Self::default()
+        match fs::read_to_string(&path) {
+            Ok(source) => match Self::from_toml(&source) {
+                Ok(config) => (config, None),
+                Err(error) => (
+                    Self::default(),
+                    Some(format!(
+                        "La configuración existente no es válida ({}): {error}. No se sobrescribirá automáticamente.",
+                        path.display()
+                    )),
+                ),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(error) => (
+                Self::default(),
+                Some(format!(
+                    "No se pudo leer la configuración ({}): {error}",
+                    path.display()
+                )),
+            ),
         }
     }
 
     fn from_toml(source: &str) -> Result<Self> {
         let values: toml::Value = toml::from_str(source)?;
         let mut config: Self = values.clone().try_into()?;
-        // Upgrade only the old defaults. Explicitly saved preferences remain intact.
-        if values.get("typography_version").is_none() {
-            if (config.ui_scale - 0.8).abs() < 0.001 && (config.font_size - 13.0).abs() < 0.001 {
-                config.ui_scale = 1.0;
-                config.font_size = 17.0;
-            } else if (config.font_size - 14.0).abs() < 0.001 {
-                config.font_size = 17.0;
-            }
+        // Upgrade only the unmistakable legacy defaults (13px + 0.8 scale).
+        // Other sizes are left alone because they may be deliberate preferences.
+        if values.get("typography_version").is_none()
+            && (config.ui_scale - 0.8).abs() < 0.001
+            && (config.font_size - 13.0).abs() < 0.001
+        {
+            config.ui_scale = 1.0;
+            config.font_size = 17.0;
         }
+        config.validate()?;
         Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.font_size.is_finite() && (6.0..=96.0).contains(&self.font_size),
+            "font_size debe estar entre 6 y 96"
+        );
+        anyhow::ensure!(
+            self.ui_scale.is_finite() && (0.5..=3.0).contains(&self.ui_scale),
+            "ui_scale debe estar entre 0.5 y 3.0"
+        );
+        anyhow::ensure!(
+            (1..=16).contains(&self.tab_size),
+            "tab_size debe estar entre 1 y 16"
+        );
+        anyhow::ensure!(
+            (1..=3600).contains(&self.autosave_seconds),
+            "autosave_seconds debe estar entre 1 y 3600"
+        );
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let s = toml::to_string_pretty(self)?;
-        fs::write(path, s)?;
+        write_atomic(&path, s.as_bytes())?;
         Ok(())
     }
 }
@@ -151,7 +185,7 @@ mod tests {
         assert_eq!(Config::default().font_size, 17.0);
         assert_eq!(
             Config::from_toml("font_size = 14.0").unwrap().font_size,
-            17.0
+            14.0
         );
         let old = Config::from_toml("font_size = 13.0\nui_scale = 0.8").unwrap();
         assert_eq!((old.font_size, old.ui_scale), (17.0, 1.0));
@@ -165,5 +199,20 @@ mod tests {
                 .font_size,
             14.0
         );
+    }
+
+    #[test]
+    fn invalid_toml_is_reported_as_error() {
+        assert!(Config::from_toml("font_size = [").is_err());
+        assert!(Config::from_toml("font_size = \"grande\"").is_err());
+        assert!(Config::from_toml("font_size = 0.0").is_err());
+        assert!(Config::from_toml("ui_scale = nan").is_err());
+        assert!(Config::from_toml("tab_size = 0").is_err());
+        assert!(Config::from_toml("autosave_seconds = 0").is_err());
+    }
+
+    #[test]
+    fn default_config_does_not_autosave() {
+        assert!(!Config::default().autosave);
     }
 }

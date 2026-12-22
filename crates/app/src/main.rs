@@ -1,24 +1,26 @@
 mod config;
 mod editor_features;
+mod fs_utils;
 mod lsp;
 mod recovery;
 mod session;
 mod workspace;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use config::Config;
 use core_editor::{
     EditOp, Position, SearchOptions, TextBuffer, UndoStack, find_in_buffer, replace_all,
 };
 use eframe::egui;
+use fs_utils::write_atomic;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use session::SessionData;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
-use workspace::{FileEntry, list_files_recursive, read_dir_tree};
+use workspace::{FileEntry, list_project_files, read_dir_tree};
 
 mod palette {
     use eframe::egui::Color32;
@@ -308,6 +310,29 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a text file, rejecting binary data, invalid UTF-8 and oversized files
+/// instead of silently opening them as empty documents.
+fn read_text_file(path: &Path) -> Result<String> {
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        bail!("es una carpeta");
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        bail!(
+            "el archivo es demasiado grande ({} MB; máximo {} MB)",
+            meta.len() / (1024 * 1024),
+            MAX_FILE_BYTES / (1024 * 1024)
+        );
+    }
+    let bytes = fs::read(path)?;
+    if bytes.contains(&0) {
+        bail!("parece ser un archivo binario");
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("el archivo no es UTF-8 válido"))
+}
+
 struct OpenFile {
     path: Option<PathBuf>,
     name: String,
@@ -322,12 +347,16 @@ struct OpenFile {
     dirty_on_disk: bool, // changed externally
     language: String,
     syntax_spans: Vec<syntax::HighlightSpan>,
+    syntax_highlighter: Option<syntax::SyntaxHighlighter>,
+    syntax_source: String,
+    fold_regions: Vec<editor_features::FoldRegion>,
+    minimap_lines: Vec<(usize, usize)>,
     folded: HashSet<usize>,
 }
 
 impl OpenFile {
     fn from_path(path: PathBuf) -> Result<Self> {
-        let text = fs::read_to_string(&path).unwrap_or_default();
+        let text = read_text_file(&path)?;
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -349,6 +378,10 @@ impl OpenFile {
             dirty_on_disk: false,
             language,
             syntax_spans: Vec::new(),
+            syntax_highlighter: None,
+            syntax_source: String::new(),
+            fold_regions: Vec::new(),
+            minimap_lines: Vec::new(),
             folded: HashSet::new(),
         };
         f.reparse_syntax();
@@ -370,12 +403,16 @@ impl OpenFile {
             dirty_on_disk: false,
             language: "plain".into(),
             syntax_spans: Vec::new(),
+            syntax_highlighter: None,
+            syntax_source: String::new(),
+            fold_regions: Vec::new(),
+            minimap_lines: Vec::new(),
             folded: HashSet::new(),
         }
     }
 
     fn is_dirty(&self) -> bool {
-        self.buffer.text() != self.last_saved_text
+        self.buffer.is_dirty()
     }
 
     fn title(&self) -> String {
@@ -386,49 +423,90 @@ impl OpenFile {
         }
     }
 
-    fn apply_undo(&mut self) {
-        if let Some(op) = self.undo.undo() {
-            if !op.deleted.is_empty() {
-                let end = op.start + op.deleted.chars().count();
-                self.buffer.remove(op.start, end);
-            }
-            if !op.inserted.is_empty() {
-                self.buffer.insert(op.start, &op.inserted);
-            }
-            self.cursor = self.buffer.clamp_pos(op.cursor_after);
-            self.desired_col = self.cursor.col;
-            self.selection_anchor = None;
-            self.reparse_syntax();
+    fn apply_undo(&mut self) -> bool {
+        let Some(op) = self.undo.undo() else {
+            return false;
+        };
+        if !op.deleted.is_empty() {
+            let end = op.start + op.deleted.chars().count();
+            self.buffer.remove(op.start, end);
         }
+        if !op.inserted.is_empty() {
+            self.buffer.insert(op.start, &op.inserted);
+        }
+        self.cursor = self.buffer.clamp_pos(op.cursor_after);
+        self.desired_col = self.cursor.col;
+        self.selection_anchor = None;
+        if self.buffer.text() == self.last_saved_text {
+            self.buffer.mark_clean();
+            self.dirty_on_disk = false;
+        }
+        self.reparse_syntax();
+        true
     }
 
-    fn apply_redo(&mut self) {
-        if let Some(op) = self.undo.redo() {
-            if !op.deleted.is_empty() {
-                let end = op.start + op.deleted.chars().count();
-                self.buffer.remove(op.start, end);
-            }
-            if !op.inserted.is_empty() {
-                self.buffer.insert(op.start, &op.inserted);
-            }
-            self.cursor = self.buffer.clamp_pos(op.cursor_after);
-            self.desired_col = self.cursor.col;
-            self.selection_anchor = None;
-            self.reparse_syntax();
+    fn apply_redo(&mut self) -> bool {
+        let Some(op) = self.undo.redo() else {
+            return false;
+        };
+        if !op.deleted.is_empty() {
+            let end = op.start + op.deleted.chars().count();
+            self.buffer.remove(op.start, end);
         }
+        if !op.inserted.is_empty() {
+            self.buffer.insert(op.start, &op.inserted);
+        }
+        self.cursor = self.buffer.clamp_pos(op.cursor_after);
+        self.desired_col = self.cursor.col;
+        self.selection_anchor = None;
+        if self.buffer.text() == self.last_saved_text {
+            self.buffer.mark_clean();
+            self.dirty_on_disk = false;
+        }
+        self.reparse_syntax();
+        true
     }
 
     fn reparse_syntax(&mut self) {
         let lang = syntax::Lang::from_name(&self.language);
+        let text = self.buffer.text();
+        self.fold_regions = editor_features::fold_regions(&text);
+        self.minimap_lines = text
+            .split('\n')
+            .map(|line| {
+                let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+                let trimmed_len = line.trim().chars().count();
+                (indent, trimmed_len)
+            })
+            .collect();
         if lang == syntax::Lang::Plain {
-            // try by extension-less name? keep plain
-        }
-        if let Ok(mut h) = syntax::SyntaxHighlighter::new(lang) {
-            let text = self.buffer.text();
-            h.parse(&text);
-            self.syntax_spans = h.highlight_spans(&text);
-        } else {
             self.syntax_spans.clear();
+            self.syntax_highlighter = None;
+            self.syntax_source.clear();
+            return;
+        }
+        let needs_new = self
+            .syntax_highlighter
+            .as_ref()
+            .is_none_or(|h| h.lang() != lang);
+        if needs_new {
+            match syntax::SyntaxHighlighter::new(lang) {
+                Ok(mut h) => {
+                    h.parse(&text);
+                    self.syntax_spans = h.highlight_spans(&text);
+                    self.syntax_highlighter = Some(h);
+                    self.syntax_source = text;
+                }
+                Err(_) => {
+                    self.syntax_spans.clear();
+                    self.syntax_highlighter = None;
+                    self.syntax_source.clear();
+                }
+            }
+        } else if let Some(h) = self.syntax_highlighter.as_mut() {
+            h.parse_changed(&self.syntax_source, &text);
+            self.syntax_spans = h.highlight_spans(&text);
+            self.syntax_source = text;
         }
     }
 }
@@ -463,8 +541,31 @@ enum SidebarMode {
     Extensions,
 }
 
+struct CommandResult {
+    command: String,
+    stdout: String,
+    stderr: String,
+    success: bool,
+    status: String,
+    error: Option<String>,
+}
+
+type SearchResults = Vec<(PathBuf, usize, String)>;
+type FormatJob = (usize, PathBuf, Receiver<std::result::Result<(), String>>);
+
+#[derive(Default)]
+struct BackgroundState {
+    scan_rx: Option<Receiver<(Vec<FileEntry>, Vec<PathBuf>)>>,
+    git_rx: Option<Receiver<String>>,
+    search_rx: Option<Receiver<(SearchResults, String)>>,
+    terminal_rx: Option<Receiver<CommandResult>>,
+    run_rx: Option<Receiver<CommandResult>>,
+    format_rx: Option<FormatJob>,
+}
+
 struct CodetApp {
     config: Config,
+    config_error: Option<String>,
     workspace_root: Option<PathBuf>,
     recent_workspaces: Vec<PathBuf>,
     sidebar_preview: bool,
@@ -492,6 +593,7 @@ struct CodetApp {
     show_quick_open: bool,
     quick_open_query: String,
     quick_open_files: Vec<PathBuf>,
+    quick_open_lower: Vec<String>,
     quick_open_selected: usize,
     // command palette
     show_palette: bool,
@@ -518,27 +620,33 @@ struct CodetApp {
     // run
     show_settings: bool,
     show_beta_notice: bool,
+    beta_notice_dismissed: bool,
     // file watcher
     watcher: Option<RecommendedWatcher>,
     watch_rx: Option<Receiver<notify::Result<notify::Event>>>,
     last_autosave: Instant,
     last_watch_poll: Instant,
+    last_scan_at: Instant,
     // confirm close
     confirm_close_tab: Option<usize>,
-    // session
-    restore_done: bool,
+    background: BackgroundState,
 }
 
 impl CodetApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let config = Config::load();
+        let (config, config_error) = Config::load_with_error();
         apply_theme(&cc.egui_ctx, &config);
 
         let mut app = Self::empty(config);
-        app.show_beta_notice = true;
+        app.config_error = config_error;
+        if let Some(message) = &app.config_error {
+            app.status = message.clone();
+        }
 
         // restore session
         let session = SessionData::load();
+        app.beta_notice_dismissed = session.beta_notice_dismissed;
+        app.show_beta_notice = !app.beta_notice_dismissed;
         app.recent_workspaces = session
             .recent_workspaces
             .iter()
@@ -582,7 +690,9 @@ impl CodetApp {
             app.open_files.push(OpenFile::untitled());
         }
         app.recover_unsaved();
-        app.restore_done = true;
+        // Persist recovered buffers immediately so a crash before the next
+        // autosave tick cannot lose them after the snapshot was consumed.
+        app.save_recovery_snapshot();
         app.refresh_git_status();
         app
     }
@@ -590,6 +700,7 @@ impl CodetApp {
     fn empty(config: Config) -> Self {
         Self {
             config,
+            config_error: None,
             workspace_root: None,
             recent_workspaces: Vec::new(),
             sidebar_preview: false,
@@ -614,6 +725,7 @@ impl CodetApp {
             show_quick_open: false,
             quick_open_query: String::new(),
             quick_open_files: Vec::new(),
+            quick_open_lower: Vec::new(),
             quick_open_selected: 0,
             show_palette: false,
             palette_query: String::new(),
@@ -635,26 +747,45 @@ impl CodetApp {
             global_search_status: String::new(),
             show_settings: false,
             show_beta_notice: false,
+            beta_notice_dismissed: false,
             watcher: None,
             watch_rx: None,
             last_autosave: Instant::now(),
             last_watch_poll: Instant::now(),
+            last_scan_at: Instant::now() - Duration::from_secs(1),
             confirm_close_tab: None,
-            restore_done: false,
+            background: BackgroundState::default(),
         }
     }
 
     fn open_workspace(&mut self, path: PathBuf) {
+        self.lsp.reset();
         self.collapsed_dirs.clear();
         self.recent_workspaces.retain(|p| p != &path);
         self.recent_workspaces.insert(0, path.clone());
         self.recent_workspaces.truncate(10);
         self.workspace_root = Some(path.clone());
-        self.tree = read_dir_tree(&path, 12);
-        self.quick_open_files = list_files_recursive(&path);
+        self.tree.clear();
+        self.quick_open_files.clear();
+        self.quick_open_lower.clear();
         self.setup_watcher(&path);
+        self.spawn_scan();
+        self.last_scan_at = Instant::now();
         self.status = format!("Workspace: {}", path.display());
         self.refresh_git_status();
+    }
+
+    fn spawn_scan(&mut self) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let tree = read_dir_tree(&root, 12);
+            let files = list_project_files(&root);
+            let _ = tx.send((tree, files));
+        });
+        self.background.scan_rx = Some(rx);
     }
 
     fn setup_watcher(&mut self, root: &Path) {
@@ -697,7 +828,13 @@ impl CodetApp {
             self.focus_tab(idx);
             return Ok(());
         }
-        let file = OpenFile::from_path(path.clone())?;
+        let file = match OpenFile::from_path(path.clone()) {
+            Ok(file) => file,
+            Err(error) => {
+                self.status = format!("No se pudo abrir {}: {error}", path.display());
+                return Err(error);
+            }
+        };
         let lang = file.language.clone();
         let text = file.buffer.text();
         self.open_files.push(file);
@@ -717,60 +854,76 @@ impl CodetApp {
         self.open_files.get_mut(self.active_tab)
     }
 
-    fn save_active(&mut self) {
+    fn save_active(&mut self) -> bool {
         let Some(tab) = self.active_tab_checked() else {
-            return;
+            return false;
         };
-        let (path_opt, text) = {
-            let f = &self.open_files[tab];
-            (f.path.clone(), f.buffer.text())
-        };
+        let path_opt = self.open_files[tab].path.clone();
+        let mut newly_assigned = false;
         let path = match path_opt {
             Some(p) => p,
             None => {
                 // save as
                 if let Some(p) = rfd::FileDialog::new().save_file() {
-                    self.open_files[tab].path = Some(p.clone());
-                    self.open_files[tab].name = p
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    self.open_files[tab].language = detect_language(&p);
+                    newly_assigned = true;
                     p
                 } else {
-                    return;
+                    return false;
                 }
             }
         };
-        if let Err(e) = fs::write(&path, &text) {
+        let text = self.open_files[tab].buffer.text();
+        if let Err(e) = write_atomic(&path, text.as_bytes()) {
             self.status = format!("Error al guardar: {e}");
-            return;
+            return false;
         }
         let f = &mut self.open_files[tab];
-        f.last_saved_text = text;
+        if newly_assigned {
+            f.path = Some(path.clone());
+            f.name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            f.language = detect_language(&path);
+        }
+        f.last_saved_text = text.clone();
         f.last_disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
         f.buffer.mark_clean();
         f.dirty_on_disk = false;
+        if newly_assigned {
+            f.reparse_syntax();
+        }
         let lang = f.language.clone();
-        let p2 = path.clone();
-        if let Some(root) = self.workspace_root.clone() {
-            self.lsp.did_save(&lang, &p2);
-            let _ = root;
+        if newly_assigned {
+            if let Some(root) = self.workspace_root.clone() {
+                self.lsp.did_open(&lang, &root, &path, &text, &self.config);
+            }
+        } else if self.workspace_root.is_some() {
+            self.lsp.did_save(&lang, &path);
         }
         self.status = format!("Guardado: {}", path.display());
+        true
     }
 
-    fn save_active_as(&mut self) {
+    fn save_active_as(&mut self) -> bool {
         let Some(tab) = self.active_tab_checked() else {
-            return;
+            return false;
         };
-        if let Some(p) = rfd::FileDialog::new().save_file() {
-            let text = self.open_files[tab].buffer.text();
-            if let Err(e) = fs::write(&p, &text) {
-                self.status = format!("Error al guardar: {e}");
-                return;
-            }
+        let Some(p) = rfd::FileDialog::new().save_file() else {
+            return false;
+        };
+        let text = self.open_files[tab].buffer.text();
+        if let Err(e) = write_atomic(&p, text.as_bytes()) {
+            self.status = format!("Error al guardar: {e}");
+            return false;
+        }
+        let (old_path, old_lang) = {
+            let f = &self.open_files[tab];
+            (f.path.clone(), f.language.clone())
+        };
+        let new_lang = detect_language(&p);
+        {
             let f = &mut self.open_files[tab];
             f.path = Some(p.clone());
             f.name = p
@@ -778,13 +931,29 @@ impl CodetApp {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            f.language = detect_language(&p);
-            f.last_saved_text = text;
+            f.language = new_lang.clone();
+            f.last_saved_text = text.clone();
             f.last_disk_mtime = fs::metadata(&p).and_then(|m| m.modified()).ok();
             f.buffer.mark_clean();
             f.dirty_on_disk = false;
-            self.status = format!("Guardado: {}", p.display());
+            if old_lang != new_lang {
+                f.reparse_syntax();
+            }
         }
+        if let Some(root) = self.workspace_root.clone() {
+            if let Some(old) = old_path.as_ref()
+                && old != &p
+            {
+                self.lsp.did_close(&old_lang, old);
+            }
+            if old_path.as_deref() == Some(p.as_path()) {
+                self.lsp.did_save(&new_lang, &p);
+            } else {
+                self.lsp.did_open(&new_lang, &root, &p, &text, &self.config);
+            }
+        }
+        self.status = format!("Guardado: {}", p.display());
+        true
     }
 
     fn active_tab_checked(&self) -> Option<usize> {
@@ -809,6 +978,13 @@ impl CodetApp {
     fn do_close_tab(&mut self, idx: usize) {
         if idx >= self.open_files.len() {
             return;
+        }
+        let (lang, path) = {
+            let f = &self.open_files[idx];
+            (f.language.clone(), f.path.clone())
+        };
+        if let Some(path) = path {
+            self.lsp.did_close(&lang, &path);
         }
         self.open_files.remove(idx);
         self.split_tab = match self.split_tab {
@@ -842,26 +1018,36 @@ impl CodetApp {
     }
 
     fn commit_text(&mut self, tab: usize, text: String, cursor: usize) {
-        let file = &mut self.open_files[tab];
-        let old = file.buffer.text();
-        if old == text {
-            return;
+        {
+            let file = &mut self.open_files[tab];
+            let old = file.buffer.text();
+            if old == text {
+                return;
+            }
+            let before = file.cursor;
+            let old_chars: Vec<char> = old.chars().collect();
+            let new_chars: Vec<char> = text.chars().collect();
+            let (range, inserted) = editor_features::difference(&old_chars, &new_chars);
+            let deleted: String = old_chars[range.clone()].iter().collect();
+            if !deleted.is_empty() {
+                file.buffer.remove(range.start, range.end);
+            }
+            if !inserted.is_empty() {
+                file.buffer.insert(range.start, &inserted);
+            }
+            let after = file.buffer.char_to_pos(cursor.min(file.buffer.len_chars()));
+            file.undo.push(EditOp {
+                start: range.start,
+                deleted,
+                inserted,
+                cursor_before: before,
+                cursor_after: after,
+            });
+            file.cursor = after;
+            file.desired_col = after.col;
+            file.folded.clear();
+            file.reparse_syntax();
         }
-        let before = file.cursor;
-        let buffer = TextBuffer::from_text(&text);
-        let after = buffer.char_to_pos(cursor.min(buffer.len_chars()));
-        file.undo.push(EditOp {
-            start: 0,
-            deleted: old,
-            inserted: text,
-            cursor_before: before,
-            cursor_after: after,
-        });
-        file.buffer = buffer;
-        file.cursor = after;
-        file.desired_col = after.col;
-        file.folded.clear();
-        file.reparse_syntax();
         self.notify_file_changed(tab);
     }
 
@@ -878,29 +1064,21 @@ impl CodetApp {
             return;
         };
         // save first so formatter reads disk
-        self.save_active();
-        let result = run_formatter(&lang, &path);
-        match result {
-            Ok(()) => {
-                // reload
-                if let Ok(text) = fs::read_to_string(&path) {
-                    let f = &mut self.open_files[tab];
-                    let cursor = f.cursor;
-                    f.buffer = TextBuffer::from_text(&text);
-                    f.last_saved_text = text;
-                    f.cursor = f.buffer.clamp_pos(cursor);
-                    f.undo.clear();
-                    f.folded.clear();
-                    f.reparse_syntax();
-                    f.last_disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    self.status = "Formateado".into();
-                    self.notify_file_changed(tab);
-                }
-            }
-            Err(e) => {
-                self.status = format!("Formato no disponible: {e}");
-            }
+        if !self.save_active() {
+            return;
         }
+        if self.background.format_rx.is_some() {
+            self.status = "Ya hay un formateo en curso".into();
+            return;
+        }
+        let (tx, rx) = channel();
+        let path_for_thread = path.clone();
+        std::thread::spawn(move || {
+            let result = run_formatter(&lang, &path_for_thread);
+            let _ = tx.send(result);
+        });
+        self.background.format_rx = Some((tab, path, rx));
+        self.status = "Formateando…".into();
     }
 
     fn refresh_git_status(&mut self) {
@@ -908,54 +1086,15 @@ impl CodetApp {
             self.git_output = "Sin workspace abierto.".into();
             return;
         };
-        let status = std::process::Command::new("git")
-            .args(["status", "--short", "--branch"])
-            .current_dir(&root)
-            .output();
-        let diff = std::process::Command::new("git")
-            .args(["diff", "--stat", "--patch", "--unified=3"])
-            .current_dir(&root)
-            .output();
-        let mut s = String::new();
-        match status {
-            Ok(o) => {
-                s.push_str("== status ==\n");
-                s.push_str(&String::from_utf8_lossy(&o.stdout));
-                let err = String::from_utf8_lossy(&o.stderr);
-                if !err.trim().is_empty() {
-                    s.push_str(&err);
-                }
-            }
-            Err(e) => {
-                s.push_str(&format!("git no disponible: {e}"));
-                self.git_output = s;
-                return;
-            }
+        if self.background.git_rx.is_some() {
+            return;
         }
-        if let Ok(o) = diff {
-            let d = String::from_utf8_lossy(&o.stdout);
-            if d.trim().is_empty() {
-                s.push_str("\n(sin diff sin stage)");
-            } else {
-                s.push_str("\n== diff ==\n");
-                // limit size
-                let max = 12000usize;
-                if d.len() > max {
-                    let mut end = max;
-                    while !d.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    s.push_str(&d[..end]);
-                    s.push_str("\n... (diff truncado) ...\n");
-                } else {
-                    s.push_str(&d);
-                }
-            }
-        }
-        if s.trim().is_empty() {
-            s = "(sin cambios)".into();
-        }
-        self.git_output = s;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(build_git_status(&root));
+        });
+        self.git_output = "Actualizando estado de Git…".into();
+        self.background.git_rx = Some(rx);
     }
 
     fn run_terminal_command(&mut self) {
@@ -963,42 +1102,22 @@ impl CodetApp {
         if cmd.is_empty() {
             return;
         }
+        if self.background.terminal_rx.is_some() {
+            self.status = "Esperá a que termine el comando anterior".into();
+            return;
+        }
         let cwd = self
             .workspace_root
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        self.terminal_output.push_str(&format!("$ {cmd}\n"));
-        let out = if cfg!(target_os = "windows") {
-            std::process::Command::new("cmd")
-                .args(["/C", &cmd])
-                .current_dir(&cwd)
-                .output()
-        } else {
-            std::process::Command::new("sh")
-                .args(["-lc", &cmd])
-                .current_dir(&cwd)
-                .output()
-        };
-        match out {
-            Ok(o) => {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                self.terminal_output.push_str(&stdout);
-                self.terminal_output.push_str(&stderr);
-                self.output_text
-                    .push_str(&format!("$ {cmd}\n{}{}", stdout, stderr));
-                if !o.status.success() {
-                    self.output_text
-                        .push_str(&format!("[salida: {}]\n", o.status));
-                }
-            }
-            Err(e) => {
-                let msg = format!("error: {e}\n");
-                self.terminal_output.push_str(&msg);
-                self.output_text.push_str(&msg);
-            }
-        }
+        push_limited(&mut self.terminal_output, &format!("$ {cmd}\n"));
         self.terminal_input.clear();
+        let (tx, rx) = channel();
+        let command = cmd.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_shell_command(&command, &cwd));
+        });
+        self.background.terminal_rx = Some(rx);
         self.show_bottom_panel = true;
         self.bottom_panel = PanelTab::Terminal;
     }
@@ -1010,42 +1129,22 @@ impl CodetApp {
         } else {
             cmd
         };
+        if self.background.run_rx.is_some() {
+            self.status = "Ya hay una ejecución en curso".into();
+            return;
+        }
         let cwd = self
             .workspace_root
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        self.output_text.push_str(&format!("$ {cmd}\n"));
-        let out = if cfg!(target_os = "windows") {
-            std::process::Command::new("cmd")
-                .args(["/C", &cmd])
-                .current_dir(&cwd)
-                .output()
-        } else {
-            std::process::Command::new("sh")
-                .args(["-lc", &cmd])
-                .current_dir(&cwd)
-                .output()
-        };
-        match out {
-            Ok(o) => {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                self.output_text.push_str(&stdout);
-                self.output_text.push_str(&stderr);
-                if o.status.success() {
-                    self.status = "Ejecución finalizada".into();
-                } else {
-                    self.status = format!("Ejecución terminó con {}", o.status);
-                    self.output_text
-                        .push_str(&format!("[salida: {}]\n", o.status));
-                }
-            }
-            Err(e) => {
-                let msg = format!("error al ejecutar: {e}\n");
-                self.output_text.push_str(&msg);
-                self.status = "Error al ejecutar comando".into();
-            }
-        }
+        push_limited(&mut self.output_text, &format!("$ {cmd}\n"));
+        let (tx, rx) = channel();
+        let command = cmd.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_shell_command(&command, &cwd));
+        });
+        self.background.run_rx = Some(rx);
+        self.status = "Ejecutando comando…".into();
         self.show_bottom_panel = true;
         self.bottom_panel = PanelTab::Output;
     }
@@ -1061,78 +1160,261 @@ impl CodetApp {
             self.global_search_status = "Abrí una carpeta para buscar en el workspace.".into();
             return;
         };
+        if self.background.search_rx.is_some() {
+            self.global_search_status = "Búsqueda en curso…".into();
+            return;
+        }
+        let (tx, rx) = channel();
         let ql = q.to_lowercase();
-        let mut count = 0usize;
-        let mut files_scanned = 0usize;
-        for path in list_files_recursive(&root) {
-            files_scanned += 1;
-            if files_scanned > 2000 {
-                break;
+        std::thread::spawn(move || {
+            let mut results = Vec::new();
+            let mut files_scanned = 0usize;
+            for path in list_project_files(&root) {
+                files_scanned += 1;
+                if files_scanned > 2000 {
+                    break;
+                }
+                if fs::metadata(&path)
+                    .map(|m| m.len() > MAX_FILE_BYTES)
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                for (i, line) in text.lines().enumerate() {
+                    if line.to_lowercase().contains(&ql) {
+                        results.push((
+                            path.clone(),
+                            i + 1,
+                            line.trim().chars().take(180).collect(),
+                        ));
+                        if results.len() >= 200 {
+                            break;
+                        }
+                    }
+                }
+                if results.len() >= 200 {
+                    break;
+                }
             }
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
+            let status = if results.is_empty() {
+                "Sin resultados.".into()
+            } else {
+                format!("{} resultado(s)", results.len())
             };
-            for (i, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(&ql) {
-                    self.global_search_results.push((
-                        path.clone(),
-                        i + 1,
-                        line.trim().chars().take(180).collect(),
-                    ));
-                    count += 1;
-                    if count >= 200 {
-                        break;
+            let _ = tx.send((results, status));
+        });
+        self.global_search_status = "Buscando en el workspace…".into();
+        self.background.search_rx = Some(rx);
+    }
+
+    fn poll_background(&mut self) {
+        if let Some(rx) = self.background.scan_rx.take() {
+            match rx.try_recv() {
+                Ok((tree, files)) => {
+                    self.tree = tree;
+                    self.quick_open_lower = files
+                        .iter()
+                        .map(|p| p.display().to_string().to_lowercase())
+                        .collect();
+                    self.quick_open_files = files;
+                }
+                Err(TryRecvError::Empty) => self.background.scan_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.background.git_rx.take() {
+            match rx.try_recv() {
+                Ok(output) => self.git_output = output,
+                Err(TryRecvError::Empty) => self.background.git_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.background.search_rx.take() {
+            match rx.try_recv() {
+                Ok((results, status)) => {
+                    self.global_search_results = results;
+                    self.global_search_status = status;
+                }
+                Err(TryRecvError::Empty) => self.background.search_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.background.terminal_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => self.finish_terminal_command(result),
+                Err(TryRecvError::Empty) => self.background.terminal_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.background.run_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => self.finish_project_command(result),
+                Err(TryRecvError::Empty) => self.background.run_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some((tab, path, rx)) = self.background.format_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => self.finish_format(tab, &path, result),
+                Err(TryRecvError::Empty) => {
+                    self.background.format_rx = Some((tab, path, rx));
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+    }
+
+    fn finish_terminal_command(&mut self, result: CommandResult) {
+        if let Some(error) = result.error {
+            let msg = format!("error: {error}\n");
+            push_limited(&mut self.terminal_output, &msg);
+            push_limited(&mut self.output_text, &msg);
+            return;
+        }
+        push_limited(&mut self.terminal_output, &result.stdout);
+        push_limited(&mut self.terminal_output, &result.stderr);
+        push_limited(&mut self.output_text, &result.stdout);
+        push_limited(&mut self.output_text, &result.stderr);
+        if !result.success {
+            let status = format!("[salida: {}]\n", result.status);
+            push_limited(&mut self.output_text, &status);
+            push_limited(&mut self.terminal_output, &status);
+        }
+        let _ = result.command;
+    }
+
+    fn finish_project_command(&mut self, result: CommandResult) {
+        if let Some(error) = result.error {
+            let msg = format!("error al ejecutar: {error}\n");
+            push_limited(&mut self.output_text, &msg);
+            self.status = "Error al ejecutar comando".into();
+            return;
+        }
+        push_limited(&mut self.output_text, &result.stdout);
+        push_limited(&mut self.output_text, &result.stderr);
+        if result.success {
+            self.status = "Ejecución finalizada".into();
+        } else {
+            self.status = format!("Ejecución terminó con {}", result.status);
+            let line = format!("[salida: {}]\n", result.status);
+            push_limited(&mut self.output_text, &line);
+        }
+    }
+
+    fn finish_format(&mut self, tab: usize, path: &Path, result: std::result::Result<(), String>) {
+        match result {
+            Ok(()) => {
+                let Some(file) = self.open_files.get(tab) else {
+                    return;
+                };
+                if file.path.as_deref() != Some(path) {
+                    return;
+                }
+                match read_text_file(path) {
+                    Ok(text) => {
+                        let f = &mut self.open_files[tab];
+                        let cursor = f.cursor;
+                        f.buffer = TextBuffer::from_text(&text);
+                        f.last_saved_text = text;
+                        f.cursor = f.buffer.clamp_pos(cursor);
+                        f.desired_col = f.cursor.col;
+                        f.undo.clear();
+                        f.folded.clear();
+                        f.dirty_on_disk = false;
+                        f.last_disk_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+                        f.reparse_syntax();
+                        self.status = "Formateado".into();
+                        self.notify_file_changed(tab);
+                        let lang = self.open_files[tab].language.clone();
+                        if self.workspace_root.is_some() {
+                            self.lsp.did_save(&lang, path);
+                        }
+                    }
+                    Err(error) => {
+                        self.status = format!("No se pudo recargar tras formatear: {error}");
                     }
                 }
             }
-            if count >= 200 {
-                break;
+            Err(e) => {
+                self.status = format!("Formato no disponible: {e}");
             }
         }
-        self.global_search_status = if count == 0 {
-            "Sin resultados.".into()
-        } else {
-            format!("{} resultado(s)", count)
-        };
     }
 
     fn poll_watcher(&mut self) {
         let mut changed = false;
         if let Some(rx) = &self.watch_rx {
-            while let Ok(_ev) = rx.try_recv() {
-                changed = true;
-            }
-        }
-        if changed {
-            if let Some(root) = self.workspace_root.clone() {
-                self.tree = read_dir_tree(&root, 12);
-                self.quick_open_files = list_files_recursive(&root);
-            }
-            // check open files for external changes
-            for f in &mut self.open_files {
-                if let Some(path) = &f.path
-                    && let Ok(meta) = fs::metadata(path)
-                    && let Ok(mtime) = meta.modified()
-                    && let Some(last) = f.last_disk_mtime
-                {
-                    if mtime != last && !f.is_dirty() {
-                        // reload silently
-                        if let Ok(text) = fs::read_to_string(path) {
-                            let cursor = f.cursor;
-                            f.buffer = TextBuffer::from_text(&text);
-                            f.last_saved_text = text.clone();
-                            f.cursor = f.buffer.clamp_pos(cursor);
-                            f.last_disk_mtime = Some(mtime);
-                            f.dirty_on_disk = false;
-                            f.folded.clear();
-                            f.reparse_syntax();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    Ok(event) => {
+                        if matches!(event.kind, notify::EventKind::Access(_)) {
+                            continue;
                         }
-                    } else if mtime != last && f.is_dirty() {
-                        f.dirty_on_disk = true;
+                        if event.paths.is_empty()
+                            || event.paths.iter().any(|p| watcher_path_relevant(p))
+                        {
+                            changed = true;
+                        }
                     }
+                    Err(_) => changed = true,
                 }
             }
+        }
+        if changed && self.last_scan_at.elapsed() >= Duration::from_millis(350) {
+            self.last_scan_at = Instant::now();
+            self.spawn_scan();
             self.refresh_git_status();
+        }
+        // check open files for external changes
+        let mut reloaded = Vec::new();
+        for (idx, f) in self.open_files.iter_mut().enumerate() {
+            let Some(path) = f.path.clone() else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                if f.last_disk_mtime.is_some() && f.is_dirty() {
+                    f.dirty_on_disk = true;
+                }
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let Some(last) = f.last_disk_mtime else {
+                continue;
+            };
+            if mtime == last {
+                continue;
+            }
+            if f.is_dirty() {
+                f.dirty_on_disk = true;
+                continue;
+            }
+            match read_text_file(&path) {
+                Ok(text) => {
+                    let cursor = f.cursor;
+                    f.buffer = TextBuffer::from_text(&text);
+                    f.last_saved_text = text.clone();
+                    f.cursor = f.buffer.clamp_pos(cursor);
+                    f.last_disk_mtime = Some(mtime);
+                    f.dirty_on_disk = false;
+                    f.folded.clear();
+                    f.reparse_syntax();
+                    reloaded.push((idx, f.language.clone(), path, text));
+                }
+                Err(_) => {
+                    f.dirty_on_disk = true;
+                }
+            }
+        }
+        for (_idx, lang, path, text) in reloaded {
+            if let Some(root) = self.workspace_root.clone() {
+                self.lsp
+                    .did_change(&lang, &root, &path, &text, &self.config);
+            }
         }
     }
 
@@ -1148,17 +1430,38 @@ impl CodetApp {
         if !self.config.autosave {
             return;
         }
+        let mut saved = Vec::new();
         for f in &mut self.open_files {
-            if f.is_dirty()
-                && let Some(path) = &f.path
-            {
-                let text = f.buffer.text();
-                if fs::write(path, &text).is_ok() {
-                    f.last_saved_text = text;
-                    f.last_disk_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-                    f.buffer.mark_clean();
-                }
+            if !f.is_dirty() || f.dirty_on_disk {
+                continue;
             }
+            let Some(path) = f.path.clone() else {
+                continue;
+            };
+            match fs::metadata(&path) {
+                Ok(meta) => {
+                    let current = meta.modified().ok();
+                    if current != f.last_disk_mtime {
+                        f.dirty_on_disk = true;
+                        continue;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    f.dirty_on_disk = true;
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            let text = f.buffer.text();
+            if write_atomic(&path, text.as_bytes()).is_ok() {
+                f.last_saved_text = text;
+                f.last_disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                f.buffer.mark_clean();
+                saved.push((f.language.clone(), path));
+            }
+        }
+        for (lang, path) in saved {
+            self.lsp.did_save(&lang, &path);
         }
     }
 
@@ -1181,9 +1484,12 @@ impl CodetApp {
             active_file: self
                 .active_file()
                 .and_then(|f| f.path.as_ref().map(|p| p.display().to_string())),
+            beta_notice_dismissed: self.beta_notice_dismissed,
         };
         let _ = session.save();
-        let _ = self.config.save();
+        if self.config_error.is_none() {
+            let _ = self.config.save();
+        }
         self.save_recovery_snapshot();
     }
 
@@ -1219,16 +1525,22 @@ impl CodetApp {
                     .find(|f| f.path.as_ref() == Some(&path))
                 {
                     existing.buffer = TextBuffer::from_text(&e.text);
-                    existing.last_saved_text = fs::read_to_string(&path).unwrap_or_default();
+                    existing.buffer.mark_dirty();
+                    existing.last_saved_text = read_text_file(&path).unwrap_or_default();
+                    existing.last_disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
                     existing.dirty_on_disk = false;
+                    existing.reparse_syntax();
                     self.status = "Recuperados cambios no guardados".into();
                 } else {
                     let mut f = OpenFile::untitled();
                     f.name = e.name;
                     f.path = Some(path.clone());
                     f.buffer = TextBuffer::from_text(&e.text);
-                    f.last_saved_text = fs::read_to_string(&path).unwrap_or_default();
+                    f.buffer.mark_dirty();
+                    f.last_saved_text = read_text_file(&path).unwrap_or_default();
+                    f.last_disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
                     f.language = detect_language(&path);
+                    f.reparse_syntax();
                     self.open_files.push(f);
                     self.status = "Recuperados cambios no guardados".into();
                 }
@@ -1236,7 +1548,9 @@ impl CodetApp {
                 let mut f = OpenFile::untitled();
                 f.name = e.name;
                 f.buffer = TextBuffer::from_text(&e.text);
+                f.buffer.mark_dirty();
                 f.last_saved_text = String::new();
+                f.reparse_syntax();
                 self.open_files.push(f);
                 self.status = "Recuperados cambios no guardados".into();
             }
@@ -1332,8 +1646,8 @@ impl CodetApp {
             self.show_goto_line = !self.show_goto_line;
         }
         if quick_open {
-            if let Some(root) = &self.workspace_root {
-                self.quick_open_files = list_files_recursive(root);
+            if self.workspace_root.is_some() {
+                self.spawn_scan();
             }
             self.show_quick_open = true;
             self.quick_open_query.clear();
@@ -1403,12 +1717,23 @@ impl CodetApp {
         let root = self.workspace_root.clone()?;
         let f = self.active_file()?;
         let path = f.path.clone()?;
+        let line = f.cursor.line;
+        let char_idx = f.buffer.pos_to_char(f.cursor);
+        let line_start = f.buffer.line_start_char(line);
+        let chars_in_line = char_idx.saturating_sub(line_start);
+        let col_utf16: usize = f
+            .buffer
+            .line(line)
+            .chars()
+            .take(chars_in_line)
+            .map(char::len_utf16)
+            .sum();
         Some((
             f.language.clone(),
             root,
             path,
-            f.cursor.line as u32,
-            f.cursor.col as u32,
+            line as u32,
+            col_utf16 as u32,
         ))
     }
 
@@ -1419,6 +1744,7 @@ impl CodetApp {
                 return;
             }
             self.lsp.last_completions.clear();
+            self.lsp.completions_uri = None;
             self.completion_selected = 0;
             self.completion_anchor = self
                 .active_file()
@@ -1490,15 +1816,22 @@ impl CodetApp {
         }
     }
 
+    fn goto_lsp(&mut self, path: &Path, line: u32, col_utf16: u32) {
+        let _ = self.open_file(path.to_path_buf());
+        if let Some(f) = self.active_file_mut() {
+            let text = f.buffer.text();
+            let idx = lsp_pos_to_char(&text, line as usize, col_utf16 as usize);
+            let pos = f.buffer.char_to_pos(idx.min(f.buffer.len_chars()));
+            f.cursor = pos;
+            f.desired_col = pos.col;
+            f.scroll_to_line = Some(pos.line);
+        }
+    }
+
     fn apply_lsp_navigation(&mut self) {
-        if let Some(loc) = self.lsp.last_locations.first().cloned() {
-            let _ = self.open_file(loc.path.clone());
-            if let Some(f) = self.active_file_mut() {
-                f.cursor = Position::new(loc.line as usize, loc.col as usize);
-                f.scroll_to_line = Some(loc.line as usize);
-                self.status = format!("Ir a {}:{}", loc.path.display(), loc.line + 1);
-            }
-            self.lsp.last_locations.clear();
+        if let Some(loc) = self.lsp.last_definition.take() {
+            self.goto_lsp(&loc.path, loc.line, loc.col);
+            self.status = format!("Ir a {}:{}", loc.path.display(), loc.line + 1);
         }
     }
 
@@ -1506,43 +1839,43 @@ impl CodetApp {
         if self.lsp.last_format_edits.is_empty() {
             return;
         }
-        let edits = std::mem::take(&mut self.lsp.last_format_edits);
-        let Some(tab) = self.active_tab_checked() else {
-            return;
-        };
-        let f = &mut self.open_files[tab];
-        let before_cursor = f.cursor;
-        let mut text = f.buffer.text();
-        // Convert to line/col char-based edits; apply from end to start.
-        let mut edits = edits;
-        edits.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
-        for (sl, sc, el, ec, new_text) in edits {
-            let start = lsp_pos_to_char(&text, sl as usize, sc as usize);
-            let end = lsp_pos_to_char(&text, el as usize, ec as usize);
-            if start <= end && end <= text.chars().count() {
-                // rebuild string by char indices (simple but fine for format)
-                let chars: Vec<char> = text.chars().collect();
-                let mut out = String::new();
-                out.extend(chars[..start].iter());
-                out.push_str(&new_text);
-                out.extend(chars[end..].iter());
-                text = out;
-            }
-        }
-        let old = f.buffer.text();
-        if old != text {
-            let op = core_editor::EditOp {
-                start: 0,
-                deleted: old,
-                inserted: text.clone(),
-                cursor_before: before_cursor,
-                cursor_after: before_cursor,
+        let pending = std::mem::take(&mut self.lsp.last_format_edits);
+        for item in pending {
+            let path = lsp::uri_to_path(&item.uri);
+            let Some(tab) = self
+                .open_files
+                .iter()
+                .position(|f| f.path.as_deref() == Some(path.as_path()))
+            else {
+                self.status = format!("Edición LSP ignorada: {} no está abierto", path.display());
+                continue;
             };
-            f.buffer = TextBuffer::from_text(&text);
-            f.undo.push(op);
-            f.cursor = f.buffer.clamp_pos(before_cursor);
-            f.reparse_syntax();
-            self.status = "Formato LSP aplicado".into();
+            let old = self.open_files[tab].buffer.text();
+            let total_chars = old.chars().count();
+            let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+            for e in &item.edits {
+                let start = lsp_pos_to_char(&old, e.start_line as usize, e.start_col as usize);
+                let end = lsp_pos_to_char(&old, e.end_line as usize, e.end_col as usize);
+                if start <= end && end <= total_chars {
+                    ranges.push((start, end, e.new_text.clone()));
+                }
+            }
+            if ranges.is_empty() {
+                continue;
+            }
+            ranges.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            let mut chars: Vec<char> = old.chars().collect();
+            for (start, end, new_text) in ranges {
+                chars.splice(start..end, new_text.chars());
+            }
+            let new_text: String = chars.into_iter().collect();
+            if new_text != old {
+                let cursor_idx = self.open_files[tab]
+                    .buffer
+                    .pos_to_char(self.open_files[tab].cursor);
+                self.commit_text(tab, new_text, cursor_idx);
+                self.status = item.label.clone();
+            }
         }
     }
 }
@@ -1668,12 +2001,121 @@ fn run_formatter(lang: &str, path: &Path) -> Result<(), String> {
     }
 }
 
+fn build_git_status(root: &Path) -> String {
+    let status = std::process::Command::new("git")
+        .args(["status", "--short", "--branch"])
+        .current_dir(root)
+        .output();
+    let diff = std::process::Command::new("git")
+        .args(["diff", "--stat", "--patch", "--unified=3"])
+        .current_dir(root)
+        .output();
+    let mut s = String::new();
+    match status {
+        Ok(o) => {
+            s.push_str("== status ==\n");
+            s.push_str(&String::from_utf8_lossy(&o.stdout));
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !err.trim().is_empty() {
+                s.push_str(&err);
+            }
+        }
+        Err(e) => return format!("git no disponible: {e}"),
+    }
+    if let Ok(o) = diff {
+        let d = String::from_utf8_lossy(&o.stdout);
+        if d.trim().is_empty() {
+            s.push_str("\n(sin diff sin stage)");
+        } else {
+            s.push_str("\n== diff ==\n");
+            let max = 12000usize;
+            if d.len() > max {
+                let mut end = max;
+                while !d.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.push_str(&d[..end]);
+                s.push_str("\n... (diff truncado) ...\n");
+            } else {
+                s.push_str(&d);
+            }
+        }
+    }
+    if s.trim().is_empty() {
+        s = "(sin cambios)".into();
+    }
+    s
+}
+
+fn run_shell_command(command: &str, cwd: &Path) -> CommandResult {
+    let out = if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .args(["/C", command])
+            .current_dir(cwd)
+            .output()
+    } else {
+        std::process::Command::new("sh")
+            .args(["-lc", command])
+            .current_dir(cwd)
+            .output()
+    };
+    match out {
+        Ok(o) => CommandResult {
+            command: command.to_string(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+            success: o.status.success(),
+            status: o.status.to_string(),
+            error: None,
+        },
+        Err(e) => CommandResult {
+            command: command.to_string(),
+            stdout: String::new(),
+            stderr: String::new(),
+            success: false,
+            status: String::new(),
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+const MAX_PANEL_CHARS: usize = 120_000;
+
+fn push_limited(buffer: &mut String, text: &str) {
+    buffer.push_str(text);
+    let excess = buffer.chars().count().saturating_sub(MAX_PANEL_CHARS);
+    if excess > 0
+        && let Some((idx, _)) = buffer.char_indices().nth(excess)
+    {
+        buffer.drain(..idx);
+    }
+}
+
+fn watcher_path_relevant(path: &Path) -> bool {
+    for component in path.components() {
+        if let Some(name) = component.as_os_str().to_str()
+            && matches!(name, ".git" | "target" | "node_modules")
+        {
+            return false;
+        }
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.') && n.ends_with(".tmp"))
+    {
+        return false;
+    }
+    true
+}
+
 impl CodetApp {
     fn render(&mut self, ctx: &egui::Context) {
         // The native scale is only available after the viewport starts.
         // Recalculate when the window moves between monitors as well.
         sync_ui_scale(ctx, self.config.ui_scale);
         self.handle_hotkeys(ctx);
+        self.poll_background();
 
         if self.last_watch_poll.elapsed() > Duration::from_millis(500) {
             self.poll_watcher();
@@ -1752,14 +2194,18 @@ impl CodetApp {
                             .color(egui::Color32::from_rgb(188, 196, 206)),
                         |ui| {
                             if ui.button("Deshacer (Ctrl+Z)").clicked() {
-                                if let Some(f) = self.active_file_mut() {
-                                    f.apply_undo();
+                                if let Some(tab) = self.active_tab_checked()
+                                    && self.open_files[tab].apply_undo()
+                                {
+                                    self.notify_file_changed(tab);
                                 }
                                 ui.close_menu();
                             }
                             if ui.button("Rehacer (Ctrl+Y)").clicked() {
-                                if let Some(f) = self.active_file_mut() {
-                                    f.apply_redo();
+                                if let Some(tab) = self.active_tab_checked()
+                                    && self.open_files[tab].apply_redo()
+                                {
+                                    self.notify_file_changed(tab);
                                 }
                                 ui.close_menu();
                             }
@@ -1784,8 +2230,8 @@ impl CodetApp {
                             .color(egui::Color32::from_rgb(188, 196, 206)),
                         |ui| {
                             if ui.button("Apertura rápida (Ctrl+P)").clicked() {
-                                if let Some(root) = &self.workspace_root {
-                                    self.quick_open_files = list_files_recursive(root);
+                                if self.workspace_root.is_some() {
+                                    self.spawn_scan();
                                 }
                                 self.show_quick_open = true;
                                 self.quick_open_query.clear();
@@ -1881,7 +2327,9 @@ impl CodetApp {
                         };
                         if search_clicked {
                             self.quick_open_query.clear();
-                            self.quick_open_files = self.workspace_root.as_ref().map(|p| list_files_recursive(p)).unwrap_or_default();
+                            if self.workspace_root.is_some() {
+                                self.spawn_scan();
+                            }
                             self.show_quick_open = true;
                         }
                         if icon_tool(ui, UiIcon::Settings, "Configuración")
@@ -2092,14 +2540,7 @@ impl CodetApp {
                                     let label = format!("{}  {}:{}:{}", d.message, path.display(), d.line + 1, d.col + 1);
                                     let resp = ui.selectable_label(false, egui::RichText::new(label).size(UI_LABEL).color(sev_color));
                                     if resp.clicked() {
-                                        let p = path.clone();
-                                        let line = d.line as usize;
-                                        let col = d.col as usize;
-                                        let _ = self.open_file(p);
-                                        if let Some(f) = self.active_file_mut() {
-                                            f.cursor = Position::new(line, col);
-                                            f.scroll_to_line = Some(line);
-                                        }
+                                        self.goto_lsp(&path, d.line, d.col);
                                     }
                                 }
                             });
@@ -2142,11 +2583,7 @@ impl CodetApp {
                             for loc in locs.iter().take(50) {
                                 let label = format!("{}:{}:{}", loc.path.display(), loc.line+1, loc.col+1);
                                 if ui.selectable_label(false, egui::RichText::new(label).size(UI_LABEL)).clicked() {
-                                    let p = loc.path.clone();
-                                    let line = loc.line as usize;
-                                    let col = loc.col as usize;
-                                    let _ = self.open_file(p);
-                                    if let Some(f) = self.active_file_mut() { f.cursor = Position::new(line, col); f.scroll_to_line = Some(line); }
+                                    self.goto_lsp(&loc.path, loc.line, loc.col);
                                 }
                             }
                         }
@@ -2457,8 +2894,8 @@ impl CodetApp {
                                 (i.modifiers.command || i.modifiers.ctrl) &&
                                 (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z))));
                             if undo || redo {
-                                if undo { self.open_files[tab].apply_undo(); } else { self.open_files[tab].apply_redo(); }
-                                self.notify_file_changed(tab);
+                                let changed = if undo { self.open_files[tab].apply_undo() } else { self.open_files[tab].apply_redo() };
+                                if changed { self.notify_file_changed(tab); }
                             } else if output.response.changed() && text != old {
                                 let cursor = output.cursor_range.map_or(0, |r| r.primary.ccursor.index);
                                 self.commit_text(tab, text, cursor);
@@ -2467,21 +2904,21 @@ impl CodetApp {
                 }
                 if self.config.minimap {
                     let active = self.active_tab;
+                    let mut scroll_target = None;
                     if let Some(file) = self.open_files.get(active) {
-                        let source = file.buffer.text();
                         let line_count = file.buffer.line_count();
                         let cursor_line = file.cursor.line;
+                        let minimap_lines = &file.minimap_lines;
                         egui::SidePanel::right("minimap").exact_width(68.0).resizable(false)
                             .frame(egui::Frame::new().fill(palette::HEADER).inner_margin(4))
                             .show_inside(ui, |ui| {
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::vec2(ui.available_width(), ui.available_height()), egui::Sense::click_and_drag());
-                                let step = (rect.height() / line_count as f32).min(3.0);
-                                for (n, line) in source.split('\n').enumerate() {
+                                let step = (rect.height() / line_count.max(1) as f32).min(3.0);
+                                for (n, &(indent, trimmed_len)) in minimap_lines.iter().enumerate() {
                                     let y = rect.top() + n as f32 * step;
-                                    let indent = line.len() - line.trim_start().len();
                                     let x = rect.left() + (indent as f32 * 1.2).min(rect.width());
-                                    let end = (x + line.trim().chars().count() as f32 * 1.2).min(rect.right());
+                                    let end = (x + trimmed_len as f32 * 1.2).min(rect.right());
                                     if end > x { ui.painter().line_segment([egui::pos2(x, y), egui::pos2(end, y)],
                                         egui::Stroke::new(1.0_f32, palette::MUTED)); }
                                 }
@@ -2490,9 +2927,14 @@ impl CodetApp {
                                     egui::vec2(rect.width(), step.max(3.0))), 1, palette::ACCENT);
                                 if let Some(pos) = response.interact_pointer_pos() {
                                     let line = ((pos.y - rect.top()) / step.max(0.01)) as usize;
-                                    self.open_files[active].scroll_to_line = Some(line.min(line_count - 1));
+                                    scroll_target = Some(line.min(line_count.saturating_sub(1)));
                                 }
                             });
+                    }
+                    if let Some(line) = scroll_target
+                        && let Some(file) = self.open_files.get_mut(active)
+                    {
+                        file.scroll_to_line = Some(line);
                     }
                 }
                 if self.workspace_root.is_none() && self.open_files.len() == 1
@@ -2688,6 +3130,19 @@ impl CodetApp {
 
                 // main editor
                 let active = self.active_tab.min(self.open_files.len().saturating_sub(1));
+                if !self.lsp.last_completions.is_empty() {
+                    let active_uri = self
+                        .open_files
+                        .get(active)
+                        .and_then(|f| f.path.as_ref())
+                        .map(|p| lsp::path_to_uri(p));
+                    if self.lsp.completions_uri.is_none()
+                        || self.lsp.completions_uri != active_uri
+                    {
+                        self.lsp.last_completions.clear();
+                        self.completion_anchor = None;
+                    }
+                }
                 let mut editor_action: Option<EditorAction> = None;
                 let font_size = self.config.font_size;
                 let line_numbers = self.config.line_numbers;
@@ -2785,7 +3240,7 @@ impl CodetApp {
 
                 }
                 let source_text = text.clone();
-                let regions = editor_features::fold_regions(&source_text);
+                let regions = self.open_files[active].fold_regions.clone();
                 let fold_starts: HashSet<_> = regions.iter().map(|r| r.start_line).collect();
                 let fold_view = if self.open_files[active].folded.is_empty() { None } else {
                     Some(editor_features::FoldView::new(&source_text, &regions, &self.open_files[active].folded))
@@ -2977,22 +3432,36 @@ impl CodetApp {
                                     .show(ui);
                                 let output = &te_output.response;
 
+                                // Indent guides and diagnostics share one char-index map.
+                                let line_map = if fold_view.is_none()
+                                    && (self.config.indent_guides || !diagnostics_for_file.is_empty())
+                                {
+                                    Some(build_line_map(&text))
+                                } else {
+                                    None
+                                };
                                 // Indent guides (visual only, no buffer mutation)
-                                if self.config.indent_guides && fold_view.is_none() {
+                                if self.config.indent_guides
+                                    && fold_view.is_none()
+                                    && let Some(map) = line_map.as_ref()
+                                {
                                     let galley = &te_output.galley;
                                     let origin = te_output.galley_pos;
                                     let tab = self.config.tab_size.max(1);
-                                    // compute line starts in chars
-                                    let mut line_starts: Vec<usize> = Vec::new();
-                                    line_starts.push(0);
-                                    let mut count = 0usize;
-                                    for c in text.chars() {
-                                        count += 1;
-                                        if c == '\n' {
-                                            line_starts.push(count);
-                                        }
-                                    }
-                                    let chars_vec: Vec<char> = text.chars().collect();
+                                    let line_indents: Vec<usize> = text
+                                        .split('\n')
+                                        .map(|line| {
+                                            let mut cols = 0usize;
+                                            for ch in line.chars() {
+                                                match ch {
+                                                    ' ' => cols += 1,
+                                                    '\t' => cols += tab,
+                                                    _ => break,
+                                                }
+                                            }
+                                            cols
+                                        })
+                                        .collect();
                                     let guide_color = palette::BORDER;
                                     let char_w = ui.fonts(|f| {
                                         f.glyph_width(
@@ -3004,22 +3473,12 @@ impl CodetApp {
                                         )
                                     });
                                     for (row_idx, row) in galley.rows.iter().enumerate() {
-                                        let line_start = *line_starts.get(row_idx).unwrap_or(&0);
-                                        let mut indent_cols = 0usize;
-                                        let mut k = line_start;
-                                        while k < chars_vec.len() {
-                                            match chars_vec[k] {
-                                                ' ' => {
-                                                    indent_cols += 1;
-                                                    k += 1;
-                                                }
-                                                '\t' => {
-                                                    indent_cols += tab;
-                                                    k += 1;
-                                                }
-                                                _ => break,
-                                            }
+                                        if row_idx >= map.char_starts.len() {
+                                            break;
                                         }
+                                        let Some(&indent_cols) = line_indents.get(row_idx) else {
+                                            continue;
+                                        };
                                         let levels = indent_cols / tab;
                                         if levels == 0 {
                                             continue;
@@ -3038,28 +3497,41 @@ impl CodetApp {
                                 }
 
                                 // Diagnostic indicators (inline squiggles + gutter markers)
-                                if !diagnostics_for_file.is_empty() {
+                                if !diagnostics_for_file.is_empty()
+                                    && fold_view.is_none()
+                                    && let Some(map) = line_map.as_ref()
+                                {
                                     let galley = &te_output.galley;
                                     let origin = te_output.galley_pos;
-                                    let mut line_starts: Vec<usize> = vec![0];
-                                    let mut count = 0usize;
-                                    for c in text.chars() {
-                                        count += 1;
-                                        if c == '\n' {
-                                            line_starts.push(count);
-                                        }
-                                    }
-                                    let total_chars = count;
-                                    for d in diagnostics_for_file.iter().filter(|_| fold_view.is_none()) {
+                                    for d in &diagnostics_for_file {
                                         let line = d.line as usize;
-                                        let col = d.col as usize;
-                                        let line_start =
-                                            *line_starts.get(line).unwrap_or(&total_chars);
-                                        let line_end = *line_starts
+                                        let Some(&line_start) = map.char_starts.get(line) else {
+                                            continue;
+                                        };
+                                        let line_end = map
+                                            .char_starts
                                             .get(line + 1)
-                                            .unwrap_or(&(total_chars + 1));
-                                        let line_end = line_end.saturating_sub(1).min(total_chars); // exclude newline
-                                        let start = (line_start + col).min(line_end);
+                                            .map(|s| s.saturating_sub(1))
+                                            .unwrap_or(map.total_chars);
+                                        let byte_start =
+                                            map.byte_starts.get(line).copied().unwrap_or(text.len());
+                                        let mut byte_end = map
+                                            .byte_starts
+                                            .get(line + 1)
+                                            .map(|&b| b.saturating_sub(1))
+                                            .unwrap_or(text.len());
+                                        while byte_end > byte_start
+                                            && !text.is_char_boundary(byte_end)
+                                        {
+                                            byte_end -= 1;
+                                        }
+                                        let line_text = text
+                                            .get(byte_start..byte_end)
+                                            .unwrap_or("")
+                                            .trim_end_matches('\r');
+                                        let col_chars =
+                                            utf16_col_to_char_offset(line_text, d.col as usize);
+                                        let start = (line_start + col_chars).min(line_end);
                                         let end = (start + 1).min(line_end).max(start);
                                         let color = match d.severity.as_str() {
                                             "error" => egui::Color32::from_rgb(235, 110, 110),
@@ -3146,7 +3618,7 @@ impl CodetApp {
                                     let source_index = if output.has_focus() {
                                         fold_view.as_ref().map_or(cursor_idx, |v| v.source_index(cursor_idx))
                                     } else { source_cursor };
-                                    editor_action = Some(EditorAction::SyncCursorAndText(source_text.clone(), source_index));
+                                    editor_action = Some(EditorAction::SetCursor(source_index));
                                 }
                                 if !output.changed() && let Some((tab, ranges)) = &self.multi && *tab == active {
                                             for range in ranges.iter().skip(1) {
@@ -3238,59 +3710,35 @@ impl CodetApp {
                         });
 
                     // apply editor action
+                    let mut notify_lsp = false;
                     if let Some(action) = editor_action {
-                        let f = &mut self.open_files[active];
                         match action {
                             EditorAction::SyncCursorAndText(new_text, cursor_idx) => {
-                                if new_text != f.buffer.text() {
+                                if !self.open_files[active].buffer.equals_str(&new_text) {
                                     self.commit_text(active, new_text, cursor_idx);
                                 } else {
+                                    let f = &mut self.open_files[active];
                                     let idx = cursor_idx.min(f.buffer.len_chars());
                                     f.cursor = f.buffer.char_to_pos(idx);
                                     f.desired_col = f.cursor.col;
                                 }
                             }
+                            EditorAction::SetCursor(cursor_idx) => {
+                                let f = &mut self.open_files[active];
+                                let idx = cursor_idx.min(f.buffer.len_chars());
+                                f.cursor = f.buffer.char_to_pos(idx);
+                                f.desired_col = f.cursor.col;
+                            }
                             EditorAction::Undo => {
-                                let before = f.buffer.text();
-                                f.apply_undo();
-                                if before != f.buffer.text() {
-                                    let lang = f.language.clone();
-                                    let path = f.path.clone();
-                                    let text2 = f.buffer.text();
-                                    if let (Some(root), Some(path)) =
-                                        (self.workspace_root.clone(), path)
-                                    {
-                                        self.lsp.did_change(
-                                            &lang,
-                                            &root,
-                                            &path,
-                                            &text2,
-                                            &self.config,
-                                        );
-                                    }
-                                }
+                                notify_lsp = self.open_files[active].apply_undo();
                             }
                             EditorAction::Redo => {
-                                let before = f.buffer.text();
-                                f.apply_redo();
-                                if before != f.buffer.text() {
-                                    let lang = f.language.clone();
-                                    let path = f.path.clone();
-                                    let text2 = f.buffer.text();
-                                    if let (Some(root), Some(path)) =
-                                        (self.workspace_root.clone(), path)
-                                    {
-                                        self.lsp.did_change(
-                                            &lang,
-                                            &root,
-                                            &path,
-                                            &text2,
-                                            &self.config,
-                                        );
-                                    }
-                                }
+                                notify_lsp = self.open_files[active].apply_redo();
                             }
                         }
+                    }
+                    if notify_lsp {
+                        self.notify_file_changed(active);
                     }
                 });
 
@@ -3321,18 +3769,25 @@ impl CodetApp {
                 });
             if dismiss {
                 self.show_beta_notice = false;
+                self.beta_notice_dismissed = true;
+                self.save_session();
             }
         }
         // settings window
         if self.show_settings {
             let mut close = false;
             let mut save = false;
+            let config_path_label = Config::path().display().to_string();
             egui::Window::new("Configuración")
                 .collapsible(false)
                 .resizable(true)
                 .default_width(560.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
+                    if let Some(error) = &self.config_error {
+                        ui.colored_label(egui::Color32::from_rgb(230, 190, 100), error);
+                        ui.add_space(6.0);
+                    }
                     ui.label(
                         egui::RichText::new("Apariencia y comportamiento")
                             .size(UI_LABEL)
@@ -3404,6 +3859,15 @@ impl CodetApp {
                         });
                     ui.add_space(8.0);
                     ui.checkbox(&mut self.config.autosave, "Guardar automáticamente");
+                    if self.config.autosave {
+                        ui.label(
+                            egui::RichText::new(
+                                "El autosave escribe cambios en disco sin confirmación; se omite si el archivo cambió fuera de la app.",
+                            )
+                            .size(UI_LABEL)
+                            .color(egui::Color32::from_rgb(230, 190, 100)),
+                        );
+                    }
                     ui.checkbox(&mut self.config.line_numbers, "Mostrar números de línea");
                     ui.checkbox(
                         &mut self.config.highlight_current_line,
@@ -3487,7 +3951,7 @@ impl CodetApp {
                             close = true;
                         }
                         ui.label(
-                            egui::RichText::new("Archivo: ~/.config/codet/config.toml")
+                            egui::RichText::new(format!("Archivo: {config_path_label}"))
                                 .size(UI_LABEL)
                                 .color(egui::Color32::from_rgb(120, 130, 142)),
                         );
@@ -3506,10 +3970,15 @@ impl CodetApp {
                 self.show_settings = true;
             } else if save {
                 apply_theme(ctx, &self.config);
-                self.status = match self.config.save() {
-                    Ok(()) => "Configuración guardada".into(),
-                    Err(error) => format!("No se pudo guardar la configuración: {error}"),
-                };
+                match self.config.save() {
+                    Ok(()) => {
+                        self.config_error = None;
+                        self.status = "Configuración guardada".into();
+                    }
+                    Err(error) => {
+                        self.status = format!("No se pudo guardar la configuración: {error}");
+                    }
+                }
             }
             if close
                 && (!save
@@ -3549,11 +4018,19 @@ impl CodetApp {
                     let filtered: Vec<PathBuf> = self
                         .quick_open_files
                         .iter()
-                        .filter(|p| {
-                            q.is_empty() || p.display().to_string().to_lowercase().contains(&q)
+                        .enumerate()
+                        .filter(|(idx, p)| {
+                            q.is_empty()
+                                || self
+                                    .quick_open_lower
+                                    .get(*idx)
+                                    .map(|lower| lower.contains(&q))
+                                    .unwrap_or_else(|| {
+                                        p.display().to_string().to_lowercase().contains(&q)
+                                    })
                         })
                         .take(30)
-                        .cloned()
+                        .map(|(_, p)| p.clone())
                         .collect();
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
@@ -3648,8 +4125,12 @@ impl CodetApp {
                             self.open_workspace(p);
                         }
                     }
-                    "file.save" => self.save_active(),
-                    "file.saveAs" => self.save_active_as(),
+                    "file.save" => {
+                        self.save_active();
+                    }
+                    "file.saveAs" => {
+                        self.save_active_as();
+                    }
                     "file.closeTab" => {
                         if let Some(t) = self.active_tab_checked() {
                             self.close_tab(t);
@@ -3659,8 +4140,8 @@ impl CodetApp {
                     "edit.gotoLine" => self.show_goto_line = true,
                     "edit.format" => self.format_active(),
                     "view.quickOpen" => {
-                        if let Some(root) = &self.workspace_root {
-                            self.quick_open_files = list_files_recursive(root);
+                        if self.workspace_root.is_some() {
+                            self.spawn_scan();
                         }
                         self.show_quick_open = true;
                         self.quick_open_query.clear();
@@ -3678,7 +4159,7 @@ impl CodetApp {
                     "edit.fold" => {
                         if let Some(tab) = self.active_tab_checked() {
                             let file = &mut self.open_files[tab];
-                            let regions = editor_features::fold_regions(&file.buffer.text());
+                            let regions = file.fold_regions.clone();
                             let line = file.cursor.line;
                             if let Some(region) = regions
                                 .iter()
@@ -3770,10 +4251,12 @@ impl CodetApp {
                         if ui.button("Guardar").clicked() {
                             let old = self.active_tab;
                             self.active_tab = idx;
-                            self.save_active();
+                            let saved = self.save_active();
                             self.active_tab = old;
-                            self.confirm_close_tab = None;
-                            self.do_close_tab(idx);
+                            if saved {
+                                self.confirm_close_tab = None;
+                                self.do_close_tab(idx);
+                            }
                         }
                         if ui.button("Descartar").clicked() {
                             self.confirm_close_tab = None;
@@ -3803,6 +4286,7 @@ impl eframe::App for CodetApp {
 
 enum EditorAction {
     SyncCursorAndText(String, usize),
+    SetCursor(usize),
     Undo,
     Redo,
 }
@@ -4088,15 +4572,12 @@ fn syntax_highlight_layout(
 
     let span_kind_at = |char_idx: usize| -> Option<syntax::HighlightKind> {
         let byte = *byte_of_char.get(char_idx).unwrap_or(&bacc);
-        for sp in syntax_spans.iter() {
-            if byte >= sp.start_byte && byte < sp.end_byte {
-                return Some(sp.kind);
-            }
-            if sp.start_byte > byte {
-                break;
-            }
-        }
-        None
+        let idx = syntax_spans.partition_point(|sp| sp.start_byte <= byte);
+        syntax_spans[..idx]
+            .iter()
+            .rev()
+            .find(|sp| byte < sp.end_byte)
+            .map(|sp| sp.kind)
     };
 
     let mut bracket_match_idx: Option<usize> = None;
@@ -4118,7 +4599,38 @@ fn syntax_highlight_layout(
         }
     }
 
-    // Token/highlight rendering (tree-sitter spans when available, tokenizer fallback)
+    let append_token = |job: &mut egui::text::LayoutJob,
+                        start_char: usize,
+                        end_char: usize,
+                        color: egui::Color32,
+                        background: Option<egui::Color32>| {
+        if start_char >= end_char {
+            return;
+        }
+        let start = byte_of_char[start_char];
+        let end = byte_of_char[end_char];
+        job.append(
+            &text[start..end],
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color,
+                background: background.unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    };
+
+    let c_like = matches!(
+        lang,
+        "rust" | "javascript" | "typescript" | "tsx" | "c" | "cpp" | "go" | "css"
+    );
+    let line_comment_lang = matches!(
+        lang,
+        "rust" | "javascript" | "typescript" | "tsx" | "c" | "cpp" | "go"
+    );
+    let hash_comment_lang = matches!(lang, "python" | "bash" | "yaml" | "toml");
+
     let mut i = 0;
     let mut line_idx = 0usize;
     while i < chars.len() {
@@ -4136,59 +4648,186 @@ fn syntax_highlight_layout(
         };
 
         if ch == '\n' {
-            job.append(
-                "\n",
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: default_color,
-                    background: bg.unwrap_or_default(),
-                    ..Default::default()
-                },
-            );
+            append_token(&mut job, i, i + 1, default_color, bg);
             i += 1;
             line_idx += 1;
             continue;
         }
 
-        // Comments/strings/numbers via simple scan (works even without tree-sitter)
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+        // HTML comments
+        if lang == "html"
+            && ch == '<'
+            && chars.get(i + 1) == Some(&'!')
+            && chars.get(i + 2) == Some(&'-')
+            && chars.get(i + 3) == Some(&'-')
+        {
+            let start = i;
+            i += 4;
+            while i + 2 < chars.len() {
+                if chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '>' {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            if i >= chars.len() {
+                i = chars.len();
+            }
+            let newlines = chars[start..i].iter().filter(|&&c| c == '\n').count();
+            append_token(&mut job, start, i, comment_color, bg);
+            line_idx += newlines;
+            continue;
+        }
+
+        // Block comments
+        if c_like && ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            let start = i;
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = if i + 1 < chars.len() {
+                i + 2
+            } else {
+                chars.len()
+            };
+            let newlines = chars[start..i].iter().filter(|&&c| c == '\n').count();
+            append_token(&mut job, start, i, comment_color, bg);
+            line_idx += newlines;
+            continue;
+        }
+
+        // Line comments
+        if (line_comment_lang && ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/')
+            || (hash_comment_lang && ch == '#')
+        {
             let start = i;
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
-            let s: String = chars[start..i].iter().collect();
-            job.append(
-                &s,
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: comment_color,
-                    background: bg.unwrap_or_default(),
-                    ..Default::default()
-                },
-            );
+            append_token(&mut job, start, i, comment_color, bg);
             continue;
         }
-        if ch == '#' && lang == "python" {
+
+        // Rust raw strings: r"..." / r#"..."#
+        if lang == "rust" && ch == 'r' {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < chars.len() && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '"' {
+                let start = i;
+                i = j + 1;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        let mut closing = 0usize;
+                        while closing < hashes
+                            && i + 1 + closing < chars.len()
+                            && chars[i + 1 + closing] == '#'
+                        {
+                            closing += 1;
+                        }
+                        if closing == hashes {
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                let newlines = chars[start..i].iter().filter(|&&c| c == '\n').count();
+                append_token(&mut job, start, i, string_color, bg);
+                line_idx += newlines;
+                continue;
+            }
+        }
+
+        // Python triple-quoted strings
+        if lang == "python"
+            && (ch == '"' || ch == '\'')
+            && i + 2 < chars.len()
+            && chars[i + 1] == ch
+            && chars[i + 2] == ch
+        {
+            let quote = ch;
             let start = i;
-            while i < chars.len() && chars[i] != '\n' {
+            i += 3;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i = (i + 2).min(chars.len());
+                    continue;
+                }
+                if i + 2 < chars.len()
+                    && chars[i] == quote
+                    && chars[i + 1] == quote
+                    && chars[i + 2] == quote
+                {
+                    i += 3;
+                    break;
+                }
                 i += 1;
             }
-            let s: String = chars[start..i].iter().collect();
-            job.append(
-                &s,
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: comment_color,
-                    background: bg.unwrap_or_default(),
-                    ..Default::default()
-                },
-            );
+            let newlines = chars[start..i].iter().filter(|&&c| c == '\n').count();
+            append_token(&mut job, start, i, string_color, bg);
+            line_idx += newlines;
             continue;
         }
-        if ch == '"' || ch == '\'' {
+
+        // JavaScript/TypeScript template strings (may span lines)
+        if matches!(lang, "javascript" | "typescript" | "tsx") && ch == '`' {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i = (i + 2).min(chars.len());
+                    continue;
+                }
+                if chars[i] == '`' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let newlines = chars[start..i].iter().filter(|&&c| c == '\n').count();
+            append_token(&mut job, start, i, string_color, bg);
+            line_idx += newlines;
+            continue;
+        }
+
+        // Rust char literals vs lifetimes/labels
+        if lang == "rust" && ch == '\'' {
+            let mut close = None;
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '\\' {
+                let limit = (i + 12).min(chars.len());
+                while j < limit {
+                    if chars[j] == '\'' {
+                        close = Some(j);
+                        break;
+                    }
+                    if chars[j] == '\n' {
+                        break;
+                    }
+                    j += 1;
+                }
+            } else if j + 1 < chars.len()
+                && chars[j] != '\n'
+                && chars[j] != '\''
+                && chars[j + 1] == '\''
+            {
+                close = Some(j + 1);
+            }
+            if let Some(end) = close {
+                let start = i;
+                i = end + 1;
+                append_token(&mut job, start, i, string_color, bg);
+                continue;
+            }
+        }
+
+        // Single-line string/char literals
+        if ch == '"' || (ch == '\'' && lang != "rust") {
             let quote = ch;
             let start = i;
             i += 1;
@@ -4206,19 +4845,10 @@ fn syntax_highlight_layout(
                 }
                 i += 1;
             }
-            let s: String = chars[start..i].iter().collect();
-            job.append(
-                &s,
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: string_color,
-                    background: bg.unwrap_or_default(),
-                    ..Default::default()
-                },
-            );
+            append_token(&mut job, start, i, string_color, bg);
             continue;
         }
+
         if ch.is_ascii_digit() {
             let start = i;
             while i < chars.len()
@@ -4226,27 +4856,17 @@ fn syntax_highlight_layout(
             {
                 i += 1;
             }
-            let s: String = chars[start..i].iter().collect();
-            job.append(
-                &s,
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: number_color,
-                    background: bg.unwrap_or_default(),
-                    ..Default::default()
-                },
-            );
+            append_token(&mut job, start, i, number_color, bg);
             continue;
         }
+
         if ch.is_alphabetic() || ch == '_' {
             let start = i;
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
-            let s: String = chars[start..i].iter().collect();
-            let ts_kind = span_kind_at(start);
-            let color = match ts_kind {
+            let token = &text[byte_of_char[start]..byte_of_char[i]];
+            let color = match span_kind_at(start) {
                 Some(syntax::HighlightKind::Keyword) => keyword_color,
                 Some(syntax::HighlightKind::Function) => fn_color,
                 Some(syntax::HighlightKind::Type) => type_color,
@@ -4256,9 +4876,9 @@ fn syntax_highlight_layout(
                 Some(syntax::HighlightKind::String) => string_color,
                 Some(syntax::HighlightKind::Number) => number_color,
                 None => {
-                    if keywords.contains(&s.as_str()) {
+                    if keywords.contains(&token) {
                         keyword_color
-                    } else if s.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    } else if token.chars().next().is_some_and(char::is_uppercase) {
                         type_color
                     } else if i < chars.len() && chars[i] == '(' {
                         fn_color
@@ -4267,46 +4887,25 @@ fn syntax_highlight_layout(
                     }
                 }
             };
-            job.append(
-                &s,
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color,
-                    background: bg.unwrap_or_default(),
-                    ..Default::default()
-                },
-            );
+            append_token(&mut job, start, i, color, bg);
             continue;
         }
+
         if ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == '[' || ch == ']' {
-            let mut s = String::new();
-            s.push(ch);
             let color = if match_brackets {
                 egui::Color32::from_rgb(220, 190, 110)
             } else {
                 default_color
             };
-            job.append(
-                &s,
-                0.0,
-                egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color,
-                    background: bracket_bg.or(bg).unwrap_or_default(),
-                    ..Default::default()
-                },
-            );
+            append_token(&mut job, i, i + 1, color, bracket_bg.or(bg));
             i += 1;
             continue;
         }
-        // whitespace / other
+
+        // whitespace / operators
         let start = i;
         i += 1;
-        let s: String = chars[start..i].iter().collect();
-        // Use tree-sitter span for punctuation/operators when available
-        let ts_kind = span_kind_at(start);
-        let color = match ts_kind {
+        let color = match span_kind_at(start) {
             Some(syntax::HighlightKind::Comment) => comment_color,
             Some(syntax::HighlightKind::String) => string_color,
             Some(syntax::HighlightKind::Number) => number_color,
@@ -4317,45 +4916,74 @@ fn syntax_highlight_layout(
             Some(syntax::HighlightKind::Property) => egui::Color32::from_rgb(156, 220, 254),
             None => default_color,
         };
-        job.append(
-            &s,
-            0.0,
-            egui::TextFormat {
-                font_id: font_id.clone(),
-                color,
-                background: bg.unwrap_or_default(),
-                ..Default::default()
-            },
-        );
+        append_token(&mut job, start, i, color, bg);
     }
     job
 }
 
-fn lsp_pos_to_char(text: &str, line: usize, col_utf16: usize) -> usize {
-    // Best-effort: treat col as character offset in line (common for ASCII). Good enough for v1.
-    let mut char_idx = 0usize;
-    for (i, l) in text.split_inclusive('\n').enumerate() {
-        let line_text = l.to_string();
-        let line_len_chars = line_text.chars().count();
-        // remove line ending for col clamp but keep char count for next line start
-        let mut trimmed = line_text;
-        if trimmed.ends_with('\n') {
-            trimmed.pop();
-            if trimmed.ends_with('\r') {
-                trimmed.pop();
-            }
-        }
-        let trimmed_len = trimmed.chars().count();
-        if i == line {
-            let col = col_utf16.min(trimmed_len);
-            return char_idx + col;
-        }
-        char_idx += line_len_chars;
-        if !l.ends_with('\n') {
-            // last line
+struct LineMap {
+    char_starts: Vec<usize>,
+    byte_starts: Vec<usize>,
+    total_chars: usize,
+}
+
+fn build_line_map(text: &str) -> LineMap {
+    let mut char_starts = vec![0usize];
+    let mut byte_starts = vec![0usize];
+    let mut chars = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        chars += 1;
+        if ch == '\n' {
+            char_starts.push(chars);
+            byte_starts.push(byte_idx + 1);
         }
     }
-    text.chars().count()
+    LineMap {
+        char_starts,
+        byte_starts,
+        total_chars: chars,
+    }
+}
+
+/// Convert a UTF-16 column (as used by LSP) into a character offset on one line.
+fn utf16_col_to_char_offset(line: &str, col_utf16: usize) -> usize {
+    let mut utf16 = 0usize;
+    let mut chars = 0usize;
+    for c in line.chars() {
+        if utf16 >= col_utf16 || utf16 + c.len_utf16() > col_utf16 {
+            break;
+        }
+        utf16 += c.len_utf16();
+        chars += 1;
+    }
+    chars
+}
+
+fn lsp_pos_to_char(text: &str, line: usize, col_utf16: usize) -> usize {
+    let map = build_line_map(text);
+    let Some(&char_start) = map.char_starts.get(line) else {
+        return map.total_chars;
+    };
+    let char_end = map
+        .char_starts
+        .get(line + 1)
+        .map(|s| s.saturating_sub(1))
+        .unwrap_or(map.total_chars);
+    let byte_start = map.byte_starts.get(line).copied().unwrap_or(text.len());
+    let mut byte_end = map
+        .byte_starts
+        .get(line + 1)
+        .map(|&b| b.saturating_sub(1))
+        .unwrap_or(text.len());
+    while byte_end > byte_start && !text.is_char_boundary(byte_end) {
+        byte_end -= 1;
+    }
+    let line_text = text
+        .get(byte_start..byte_end)
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    let col_chars = utf16_col_to_char_offset(line_text, col_utf16);
+    (char_start + col_chars).min(char_end)
 }
 
 #[cfg(test)]
@@ -4559,6 +5187,42 @@ mod ui_tests {
             egui::Modifiers::NONE,
         );
         assert_eq!(app.open_files[0].buffer.text(), "<div></div>");
+    }
+
+    #[test]
+    fn lsp_columns_use_utf16_code_units() {
+        let text = "a😀b\r\nsecond line";
+        assert_eq!(lsp_pos_to_char(text, 0, 1), 1); // after 'a'
+        assert_eq!(lsp_pos_to_char(text, 0, 2), 1); // inside surrogate pair
+        assert_eq!(lsp_pos_to_char(text, 0, 3), 2); // after emoji
+        assert_eq!(lsp_pos_to_char(text, 0, 4), 3); // after 'b'
+        assert_eq!(lsp_pos_to_char(text, 0, 99), 3); // clamped to line end
+        assert_eq!(lsp_pos_to_char(text, 1, 6), 11); // start of line 2 is char 5
+        let map = build_line_map(text);
+        assert_eq!(
+            (map.char_starts.as_slice(), map.total_chars),
+            ([0, 5].as_slice(), 16)
+        );
+    }
+
+    #[test]
+    fn watcher_ignores_build_dirs_and_atomic_temp_files() {
+        assert!(watcher_path_relevant(Path::new("/ws/src/main.rs")));
+        assert!(!watcher_path_relevant(Path::new("/ws/target/debug/app")));
+        assert!(!watcher_path_relevant(Path::new("/ws/.git/index")));
+        assert!(!watcher_path_relevant(Path::new(
+            "/ws/node_modules/pkg/index.js"
+        )));
+        assert!(!watcher_path_relevant(Path::new(
+            "/ws/src/.main.rs.12.3.tmp"
+        )));
+    }
+
+    #[test]
+    fn panel_output_is_bounded() {
+        let mut output = String::new();
+        push_limited(&mut output, &"a".repeat(MAX_PANEL_CHARS + 100));
+        assert_eq!(output.chars().count(), MAX_PANEL_CHARS);
     }
 
     #[test]

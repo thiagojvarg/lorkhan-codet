@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use tree_sitter::{Language, Node, Parser, Tree};
+use tree_sitter::{InputEdit, Language, Node, Parser, Point, Tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -156,6 +156,20 @@ impl SyntaxHighlighter {
         self.tree = self.parser.parse(source, None);
     }
 
+    /// Reparse after an edit, reusing the previous tree-sitter tree.
+    pub fn parse_changed(&mut self, old_source: &str, new_source: &str) {
+        if self.lang == Lang::Plain {
+            self.tree = None;
+            return;
+        }
+        if let Some(tree) = self.tree.as_mut()
+            && let Some(edit) = compute_input_edit(old_source, new_source)
+        {
+            tree.edit(&edit);
+        }
+        self.tree = self.parser.parse(new_source, self.tree.as_ref());
+    }
+
     pub fn tree(&self) -> Option<&Tree> {
         self.tree.as_ref()
     }
@@ -303,6 +317,56 @@ fn is_first_child(parent: Node, child: Node) -> bool {
         .unwrap_or(false)
 }
 
+fn point_at(text: &str, byte: usize) -> Point {
+    let prefix = &text[..byte];
+    let row = prefix.bytes().filter(|&b| b == b'\n').count();
+    let column = prefix.rfind('\n').map_or(byte, |idx| byte - idx - 1);
+    Point::new(row, column)
+}
+
+fn compute_input_edit(old_source: &str, new_source: &str) -> Option<InputEdit> {
+    if old_source == new_source {
+        return None;
+    }
+    let old_bytes = old_source.as_bytes();
+    let new_bytes = new_source.as_bytes();
+    let min_len = old_bytes.len().min(new_bytes.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0
+        && (!old_source.is_char_boundary(prefix) || !new_source.is_char_boundary(prefix))
+    {
+        prefix -= 1;
+    }
+    let old_remaining = old_bytes.len() - prefix;
+    let new_remaining = new_bytes.len() - prefix;
+    let max_suffix = old_remaining.min(new_remaining);
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old_source.is_char_boundary(old_bytes.len() - suffix)
+            || !new_source.is_char_boundary(new_bytes.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    let old_end_byte = old_bytes.len() - suffix;
+    let new_end_byte = new_bytes.len() - suffix;
+    Some(InputEdit {
+        start_byte: prefix,
+        old_end_byte,
+        new_end_byte,
+        start_position: point_at(old_source, prefix),
+        old_end_position: point_at(old_source, old_end_byte),
+        new_end_position: point_at(new_source, new_end_byte),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +406,18 @@ mod tests {
         assert!(h.tree().is_some());
         let spans = h.highlight_spans("fn main() { println!(\"hi\"); }\n");
         assert!(!spans.is_empty());
+    }
+
+    #[test]
+    fn incremental_parse_keeps_tree_valid() {
+        let old = "fn main() {\n    let x = 1;\n}\n";
+        let new = "fn main() {\n    let x = 1;\n    // á\n    let y = x + 2;\n}\n";
+        let mut h = SyntaxHighlighter::new(Lang::Rust).unwrap();
+        h.parse(old);
+        h.parse_changed(old, new);
+        let tree = h.tree().unwrap();
+        assert!(!tree.root_node().has_error());
+        let spans = h.highlight_spans(new);
+        assert!(spans.iter().any(|span| span.kind == HighlightKind::Comment));
     }
 }

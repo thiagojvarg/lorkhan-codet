@@ -7,6 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspMessage {
@@ -105,6 +106,14 @@ impl LspClient {
     pub fn shutdown(&mut self) {
         let _ = self.send_request("shutdown", Value::Null);
         let _ = self.send_notification("exit", Value::Null);
+        let deadline = Instant::now() + Duration::from_millis(400);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -113,6 +122,8 @@ impl LspClient {
 impl Drop for LspClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        // Reap the child to avoid leaving zombie processes behind.
+        let _ = self.child.wait();
     }
 }
 
@@ -121,13 +132,18 @@ fn spawn_reader(stdout: std::process::ChildStdout, tx: Sender<LspEvent>) {
         let mut reader = BufReader::new(stdout);
         loop {
             match read_message(&mut reader) {
-                Ok(Some(msg)) => {
-                    if tx.send(LspEvent::Message(msg)).is_err() {
-                        break;
+                Ok(Some(msgs)) => {
+                    for msg in msgs {
+                        if tx.send(LspEvent::Message(msg)).is_err() {
+                            return;
+                        }
                     }
                 }
                 Ok(None) => break,
-                Err(_) => break,
+                Err(error) => {
+                    log::warn!("LSP reader error: {error}");
+                    break;
+                }
             }
         }
         let _ = tx.send(LspEvent::Exited);
@@ -145,7 +161,7 @@ fn spawn_stderr(stderr: std::process::ChildStderr, tx: Sender<LspEvent>) {
     });
 }
 
-fn read_message<R: Read + BufRead>(reader: &mut R) -> Result<Option<LspMessage>> {
+fn read_message<R: Read + BufRead>(reader: &mut R) -> Result<Option<Vec<LspMessage>>> {
     let mut content_length: Option<usize> = None;
     loop {
         let mut line = String::new();
@@ -157,13 +173,60 @@ fn read_message<R: Read + BufRead>(reader: &mut R) -> Result<Option<LspMessage>>
         if line_trim.is_empty() {
             break;
         }
-        if let Some(v) = line_trim.strip_prefix("Content-Length:") {
-            content_length = Some(v.trim().parse()?);
+        if let Some((name, value)) = line_trim.split_once(':')
+            && name.trim().eq_ignore_ascii_case("Content-Length")
+        {
+            content_length = Some(value.trim().parse()?);
         }
     }
     let len = content_length.ok_or_else(|| anyhow!("missing Content-Length"))?;
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
-    let msg: LspMessage = serde_json::from_slice(&body)?;
-    Ok(Some(msg))
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            log::warn!("LSP invalid JSON message ignored: {error}");
+            return Ok(Some(Vec::new()));
+        }
+    };
+    let mut messages = Vec::new();
+    let values: Vec<Value> = match value {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+    for item in values {
+        match serde_json::from_value::<LspMessage>(item) {
+            Ok(msg) => messages.push(msg),
+            Err(error) => log::warn!("LSP message could not be decoded: {error}"),
+        }
+    }
+    Ok(Some(messages))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn framed(body: &str) -> Vec<u8> {
+        format!("Content-Length: {}\r\n\r\n{}", body.len(), body).into_bytes()
+    }
+
+    #[test]
+    fn reads_frames_and_skips_invalid_json() {
+        let mut input = framed("{not json");
+        input.extend(framed(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#));
+        input.extend(framed(
+            r#"[{"jsonrpc":"2.0","method":"a"},{"jsonrpc":"2.0","method":"b"}]"#,
+        ));
+        let mut cursor = Cursor::new(input);
+        let first = read_message(&mut cursor).unwrap().unwrap();
+        assert!(first.is_empty());
+        let second = read_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, Some(Value::from(1)));
+        let third = read_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(third.len(), 2);
+        assert!(read_message(&mut cursor).unwrap().is_none());
+    }
 }

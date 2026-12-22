@@ -55,25 +55,36 @@ impl TextBuffer {
     }
 
     pub fn line(&self, line_idx: usize) -> String {
-        if line_idx >= self.rope.len_lines() {
+        let len = self.line_len_chars(line_idx);
+        if len == 0 {
             return String::new();
         }
-        let mut s = self.rope.line(line_idx).to_string();
-        if s.ends_with('\n') {
-            s.pop();
-            if s.ends_with('\r') {
-                s.pop();
-            }
-        }
-        s
+        let start = self.rope.line_to_char(line_idx);
+        self.rope.slice(start..start + len).to_string()
     }
 
     pub fn line_len_chars(&self, line_idx: usize) -> usize {
-        self.line(line_idx).chars().count()
+        if line_idx >= self.rope.len_lines() {
+            return 0;
+        }
+        let line = self.rope.line(line_idx);
+        let mut len = line.len_chars();
+        if len > 0 && line.char(len - 1) == '\n' {
+            len -= 1;
+            if len > 0 && line.char(len - 1) == '\r' {
+                len -= 1;
+            }
+        }
+        len
     }
 
     pub fn text(&self) -> String {
         self.rope.to_string()
+    }
+
+    /// Compare the buffer with a string without allocating a full copy of the rope.
+    pub fn equals_str(&self, text: &str) -> bool {
+        self.rope.chars().eq(text.chars())
     }
 
     pub fn text_slice(&self, char_start: usize, char_end: usize) -> String {
@@ -165,6 +176,14 @@ mod tests {
         let removed = b.remove(s, e);
         assert_eq!(removed, "rust ");
         assert_eq!(b.text(), "hello\nworld");
+    }
+
+    #[test]
+    fn equals_str_matches_without_mutating_dirty_state() {
+        let b = TextBuffer::from_text("hello\nworld");
+        assert!(b.equals_str("hello\nworld"));
+        assert!(!b.equals_str("hello"));
+        assert!(!b.is_dirty());
     }
 
     #[test]

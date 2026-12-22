@@ -1,0 +1,25 @@
+# Changelog
+
+Todos los cambios notables de Lorkhan Codet se documentan en este archivo.
+
+## [0.1.0-beta.1] - 2026-12-21
+
+### Corregido
+
+- Validación al abrir archivos: se rechazan binarios, archivos no UTF-8 y archivos demasiado grandes en lugar de abrirlos vacíos.
+- Guardado atómico de archivos, configuración, sesión y recuperación; los snapshots de recuperación usan permisos privados en Unix.
+- La configuración inválida se informa y no se sobrescribe automáticamente. El autoguardado queda desactivado por defecto.
+- El autoguardado no pisa archivos modificados externamente y la confirmación de cierre solo cierra si el guardado tuvo éxito.
+- El cliente LSP ahora correlaciona respuestas por ID, espera la inicialización, versiona documentos, cierra documentos al cerrar pestañas, usa URIs y columnas UTF-16 correctas y separa definiciones de referencias. Los servidores LSP se cierran correctamente y se reinician al cambiar de workspace.
+- Las ediciones de formato/rename de LSP se aplican al archivo correcto y quedan en el historial de deshacer.
+- Búsqueda y reemplazo Unicode, deshacer en reemplazo total y reparsing posterior a formato/recarga.
+- Resaltado con strings incompletos, strings multilínea de JS/Python, raw strings de Rust, lifetimes y comentarios de varios lenguajes.
+- Plegado de bloques sin falsos positivos en comentarios ni líneas con `::`.
+- Rendimiento del editor: parseo incremental con tree-sitter, reutilización del highlighter, minimapa sin reconstruir el documento en cada frame, edición por diferencias mínimas y renderizado de diagnósticos/guias más eficiente.
+- Explorador, búsqueda global, Git, terminal, ejecución y formateo se ejecutan en segundo plano; el watcher ignora `.git`, `target`, `node_modules` y temporales.
+- Se eliminaron dependencias no usadas y se agregó `rust-version = "1.88"`.
+
+### Documentación
+
+- README actualizado con requisitos del sistema, advertencia de autoguardado y estado real de la beta.
+- Se agregaron SECURITY.md, CONTRIBUTING.md, plantillas de issues y pull request.
