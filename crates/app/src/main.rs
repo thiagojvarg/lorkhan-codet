@@ -2099,14 +2099,10 @@ fn watcher_path_relevant(path: &Path) -> bool {
             return false;
         }
     }
-    if path
+    !path
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with('.') && n.ends_with(".tmp"))
-    {
-        return false;
-    }
-    true
 }
 
 impl CodetApp {
