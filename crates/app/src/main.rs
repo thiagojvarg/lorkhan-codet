@@ -4,6 +4,7 @@ mod fs_utils;
 mod lsp;
 mod recovery;
 mod session;
+mod theme;
 mod workspace;
 
 use anyhow::{Result, bail};
@@ -20,279 +21,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
+use theme::{UiIcon, apply_theme, draw_icon, file_icon, icon_action, icon_tool, sync_ui_scale};
 use workspace::{FileEntry, list_project_files, read_dir_tree};
 
-mod palette {
-    use eframe::egui::Color32;
-    pub const HEADER: Color32 = Color32::from_rgb(23, 28, 36);
-    pub const EDITOR: Color32 = Color32::from_rgb(20, 24, 31);
-    pub const SURFACE: Color32 = Color32::from_rgb(37, 37, 38);
-    pub const BADGE: Color32 = Color32::from_rgb(37, 46, 59);
-    pub const BORDER: Color32 = Color32::from_rgb(48, 58, 73);
-    pub const TEXT: Color32 = Color32::from_rgb(225, 233, 244);
-    pub const MUTED: Color32 = Color32::from_rgb(155, 170, 190);
-    pub const ACCENT: Color32 = Color32::from_rgb(112, 181, 255);
-    pub const SUCCESS: Color32 = Color32::from_rgb(100, 201, 149);
-}
-
-// Interface typography stays independent of the physical UI scale.
-const UI_META: f32 = 13.0;
-const UI_CAPTION: f32 = 14.0;
-const UI_LABEL: f32 = 15.0;
-const UI_FILE_LABEL: f32 = 15.5;
-const UI_EMPHASIS: f32 = 16.0;
-const UI_SUBTITLE: f32 = 17.0;
-const UI_HEADING: f32 = 20.0;
-const UI_BRAND: f32 = 34.0;
-
-#[derive(Clone, Copy)]
-enum UiIcon {
-    Code,
-    Folder,
-    File,
-    Search,
-    Branch,
-    Settings,
-    Play,
-    Debug,
-    Html,
-    Css,
-    Braces,
-    Terminal,
-    Layers,
-    FileMark(&'static str),
-}
-
-fn draw_icon(ui: &egui::Ui, rect: egui::Rect, icon: UiIcon, color: egui::Color32) {
-    let painter = ui.painter();
-    let point = |x: f32, y: f32| {
-        egui::pos2(
-            rect.left() + x * rect.width(),
-            rect.top() + y * rect.height(),
-        )
-    };
-    let stroke = egui::Stroke::new(1.5_f32, color);
-    let line = |points: &[(f32, f32)]| {
-        for pair in points.windows(2) {
-            painter.line_segment(
-                [point(pair[0].0, pair[0].1), point(pair[1].0, pair[1].1)],
-                stroke,
-            );
-        }
-    };
-    let circle = |x, y, r: f32| {
-        painter.circle_stroke(point(x, y), rect.width() * r, stroke);
-    };
-    match icon {
-        UiIcon::Code => {
-            line(&[(0.34, 0.27), (0.12, 0.5), (0.34, 0.73)]);
-            line(&[(0.66, 0.27), (0.88, 0.5), (0.66, 0.73)]);
-            line(&[(0.56, 0.2), (0.44, 0.8)]);
-        }
-        UiIcon::Folder => {
-            line(&[
-                (0.1, 0.78),
-                (0.1, 0.25),
-                (0.42, 0.25),
-                (0.53, 0.38),
-                (0.9, 0.38),
-                (0.9, 0.78),
-                (0.1, 0.78),
-            ]);
-        }
-        UiIcon::File => {
-            line(&[
-                (0.24, 0.12),
-                (0.60, 0.12),
-                (0.79, 0.32),
-                (0.79, 0.88),
-                (0.24, 0.88),
-                (0.24, 0.12),
-            ]);
-            line(&[(0.60, 0.12), (0.60, 0.32), (0.79, 0.32)]);
-        }
-        UiIcon::Html => {
-            line(&[(0.32, 0.16), (0.08, 0.5), (0.32, 0.84)]);
-            line(&[(0.68, 0.16), (0.92, 0.5), (0.68, 0.84)]);
-            line(&[(0.57, 0.22), (0.43, 0.78)]);
-        }
-        UiIcon::Css => {
-            line(&[(0.15, 0.25), (0.85, 0.25)]);
-            line(&[(0.15, 0.5), (0.85, 0.5)]);
-            line(&[(0.15, 0.75), (0.85, 0.75)]);
-            for (x, y) in [(0.35, 0.25), (0.65, 0.5), (0.43, 0.75)] {
-                painter.circle_filled(point(x, y), rect.width() * 0.10, color);
-            }
-        }
-        UiIcon::Braces => {
-            line(&[
-                (0.38, 0.12),
-                (0.25, 0.16),
-                (0.25, 0.39),
-                (0.14, 0.5),
-                (0.25, 0.61),
-                (0.25, 0.84),
-                (0.38, 0.88),
-            ]);
-            line(&[
-                (0.62, 0.12),
-                (0.75, 0.16),
-                (0.75, 0.39),
-                (0.86, 0.5),
-                (0.75, 0.61),
-                (0.75, 0.84),
-                (0.62, 0.88),
-            ]);
-        }
-        UiIcon::Terminal => {
-            line(&[
-                (0.12, 0.24),
-                (0.88, 0.24),
-                (0.88, 0.78),
-                (0.12, 0.78),
-                (0.12, 0.24),
-            ]);
-            line(&[(0.26, 0.38), (0.43, 0.51), (0.26, 0.64)]);
-            line(&[(0.5, 0.65), (0.71, 0.65)]);
-        }
-        UiIcon::Layers => {
-            line(&[
-                (0.1, 0.35),
-                (0.5, 0.12),
-                (0.9, 0.35),
-                (0.5, 0.58),
-                (0.1, 0.35),
-            ]);
-            line(&[(0.1, 0.53), (0.5, 0.76), (0.9, 0.53)]);
-            line(&[(0.1, 0.71), (0.5, 0.94), (0.9, 0.71)]);
-        }
-        UiIcon::FileMark(mark) => {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                mark,
-                egui::FontId::monospace(rect.width() * 0.76),
-                color,
-            );
-        }
-        UiIcon::Search => {
-            circle(0.42, 0.42, 0.25);
-            line(&[(0.6, 0.6), (0.87, 0.87)]);
-        }
-        UiIcon::Branch => {
-            circle(0.27, 0.18, 0.1);
-            circle(0.27, 0.82, 0.1);
-            circle(0.76, 0.25, 0.1);
-            line(&[(0.27, 0.28), (0.27, 0.72)]);
-            line(&[(0.76, 0.35), (0.7, 0.52), (0.27, 0.6)]);
-        }
-        UiIcon::Settings => {
-            circle(0.5, 0.5, 0.28);
-            circle(0.5, 0.5, 0.1);
-            for n in 0..8 {
-                let a = n as f32 * std::f32::consts::TAU / 8.0;
-                line(&[
-                    (0.5 + 0.28 * a.cos(), 0.5 + 0.28 * a.sin()),
-                    (0.5 + 0.4 * a.cos(), 0.5 + 0.4 * a.sin()),
-                ]);
-            }
-        }
-        UiIcon::Play => {
-            circle(0.5, 0.5, 0.38);
-            line(&[(0.41, 0.3), (0.7, 0.5), (0.41, 0.7), (0.41, 0.3)]);
-        }
-        UiIcon::Debug => {
-            circle(0.5, 0.3, 0.14);
-            line(&[
-                (0.29, 0.5),
-                (0.71, 0.5),
-                (0.66, 0.78),
-                (0.5, 0.88),
-                (0.34, 0.78),
-                (0.29, 0.5),
-            ]);
-            for y in [0.48, 0.65] {
-                line(&[(0.12, y), (0.3, y + 0.04)]);
-                line(&[(0.7, y + 0.04), (0.88, y)]);
-            }
-        }
-    }
-}
-
-fn file_icon(path: &Path) -> (UiIcon, egui::Color32) {
-    use egui::Color32 as C;
-    match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "html" | "htm" => (UiIcon::Html, C::from_rgb(242, 131, 91)),
-        "css" => (UiIcon::Css, C::from_rgb(100, 174, 240)),
-        "json" => (UiIcon::Braces, C::from_rgb(224, 192, 111)),
-        "yaml" | "yml" => (UiIcon::FileMark("Y"), C::from_rgb(195, 144, 229)),
-        "toml" => (UiIcon::FileMark("T"), C::from_rgb(221, 168, 112)),
-        "sh" | "bash" => (UiIcon::Terminal, C::from_rgb(110, 197, 151)),
-        "rs" => (UiIcon::FileMark("R"), C::from_rgb(223, 151, 106)),
-        "js" | "mjs" | "cjs" | "jsx" => (UiIcon::FileMark("JS"), C::from_rgb(230, 198, 91)),
-        "ts" | "mts" | "cts" | "tsx" => (UiIcon::FileMark("TS"), C::from_rgb(105, 171, 238)),
-        "py" => (UiIcon::FileMark("Py"), C::from_rgb(111, 183, 207)),
-        "go" => (UiIcon::FileMark("Go"), C::from_rgb(100, 200, 207)),
-        "c" | "h" => (UiIcon::FileMark("C"), C::from_rgb(130, 164, 223)),
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => {
-            (UiIcon::FileMark("C++"), C::from_rgb(130, 164, 223))
-        }
-        "md" => (UiIcon::FileMark("M"), C::from_rgb(136, 184, 229)),
-        _ => (UiIcon::File, palette::MUTED),
-    }
-}
-
-fn icon_tool(ui: &mut egui::Ui, icon: UiIcon, label: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
-    if response.hovered() || response.is_pointer_button_down_on() {
-        ui.painter().rect_filled(rect, 6, palette::BADGE);
-    }
-    draw_icon(
-        ui,
-        egui::Rect::from_center_size(rect.center(), egui::vec2(19.0, 19.0)),
-        icon,
-        palette::MUTED,
-    );
-    response.on_hover_text(label)
-}
-
-fn icon_action(
-    ui: &mut egui::Ui,
-    icon: UiIcon,
-    label: &str,
-    color: egui::Color32,
-) -> egui::Response {
-    let font = egui::FontId::proportional(15.0);
-    let text_size = ui.fonts(|fonts| {
-        fonts
-            .layout_no_wrap(label.to_owned(), font.clone(), color)
-            .size()
-    });
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(text_size.x + 34.0, 28.0), egui::Sense::click());
-    if response.hovered() || response.is_pointer_button_down_on() {
-        ui.painter().rect_filled(rect, 5, palette::BADGE);
-    }
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 13.0, rect.center().y),
-        egui::vec2(17.0, 17.0),
-    );
-    draw_icon(ui, icon_rect, icon, color);
-    ui.painter().text(
-        egui::pos2(rect.left() + 25.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        font,
-        color,
-    );
-    response
-}
+// Tipografía - usar theme::typography
+use theme::typography::{
+    SIZE_BODY as UI_META, SIZE_BRAND as UI_BRAND, SIZE_CAPTION as UI_CAPTION,
+    SIZE_EMPHASIS as UI_EMPHASIS, SIZE_HEADING as UI_HEADING, SIZE_LABEL as UI_LABEL,
+    SIZE_SMALL as UI_FILE_LABEL, SIZE_SUBTITLE as UI_SUBTITLE,
+};
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -1880,100 +1617,6 @@ impl CodetApp {
     }
 }
 
-// Treat the saved scale as the desired physical pixels per UI point. On a
-// display reporting 2x DPI, a zoom of 0.5 gives a 100% physical UI scale.
-fn sync_ui_scale(ctx: &egui::Context, requested_scale: f32) {
-    let Some(native_scale) = ctx.native_pixels_per_point() else {
-        return;
-    };
-    if !native_scale.is_finite() || native_scale <= 0.0 {
-        return;
-    }
-    let physical_scale = if (0.75..=2.0).contains(&requested_scale) {
-        requested_scale
-    } else {
-        1.0
-    };
-    let zoom = physical_scale / native_scale;
-    if (ctx.zoom_factor() - zoom).abs() > 0.0001 {
-        log::info!(
-            "UI scale: native {native_scale:.2}, zoom {zoom:.2}, physical {physical_scale:.2}"
-        );
-        ctx.set_zoom_factor(zoom);
-    }
-}
-
-fn apply_theme(ctx: &egui::Context, config: &Config) {
-    ctx.options_mut(|options| options.zoom_with_keyboard = false);
-    sync_ui_scale(ctx, config.ui_scale);
-    let mut style = (*ctx.style()).clone();
-    style.text_styles.insert(
-        egui::TextStyle::Monospace,
-        egui::FontId::new(config.font_size, egui::FontFamily::Monospace),
-    );
-    for (kind, size) in [
-        (egui::TextStyle::Body, 16.0),
-        (egui::TextStyle::Button, 15.0),
-        (egui::TextStyle::Small, 14.0),
-    ] {
-        style
-            .text_styles
-            .insert(kind, egui::FontId::proportional(size));
-    }
-    style.spacing.item_spacing = egui::vec2(8.0, 5.0);
-    style.spacing.button_padding = egui::vec2(9.0, 5.0);
-    style.spacing.indent = 16.0;
-    style.spacing.interact_size = egui::vec2(24.0, 26.0);
-    ctx.set_style(style);
-    let bg = palette::EDITOR;
-    let surface = palette::SURFACE;
-    let surface_2 = palette::BADGE;
-    let border = palette::BORDER;
-    let text = palette::TEXT;
-    let muted = palette::MUTED;
-    let accent = palette::ACCENT;
-
-    let mut v = egui::Visuals::dark();
-    v.override_text_color = Some(text);
-    v.panel_fill = palette::HEADER;
-    v.window_fill = surface;
-    v.extreme_bg_color = bg;
-    v.faint_bg_color = surface_2;
-    v.code_bg_color = bg;
-    v.hyperlink_color = accent;
-    v.selection.bg_fill = palette::BADGE;
-    v.selection.stroke = egui::Stroke::new(1.0_f32, accent);
-
-    v.widgets.noninteractive.bg_fill = surface;
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
-    v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(4);
-
-    v.widgets.inactive.bg_fill = surface_2;
-    v.widgets.inactive.weak_bg_fill = surface_2;
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, muted);
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
-    v.widgets.inactive.corner_radius = egui::CornerRadius::same(4);
-
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(40, 48, 62);
-    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(40, 48, 62);
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, text);
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(66, 79, 98));
-    v.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
-
-    v.widgets.active.bg_fill = egui::Color32::from_rgb(45, 58, 76);
-    v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(45, 58, 76);
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, text);
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent);
-    v.widgets.active.corner_radius = egui::CornerRadius::same(4);
-
-    v.widgets.open.bg_fill = surface_2;
-    v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, text);
-    v.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, border);
-
-    ctx.set_visuals(v);
-}
-
 fn run_formatter(lang: &str, path: &Path) -> Result<(), String> {
     let (cmd, args): (&str, Vec<String>) = match lang {
         "rust" => ("rustfmt", vec![path.display().to_string()]),
@@ -2124,15 +1767,15 @@ impl CodetApp {
 
         // Keep the workbench inset from the window edges.
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette::HEADER).inner_margin(egui::Margin::same(0)))
+            .frame(egui::Frame::new().fill(theme::palette::BG_PRIMARY).inner_margin(egui::Margin::same(0)))
             .show(ctx, |root_ui| {
         // Application header and workspace actions.
         egui::TopBottomPanel::top("menu")
             .frame(
                 egui::Frame::new()
-                    .fill(palette::HEADER)
+                    .fill(theme::palette::BG_PRIMARY)
                     .inner_margin(egui::Margin::symmetric(16, 8))
-                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+                    .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER)),
             )
             .show_inside(root_ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2142,7 +1785,7 @@ impl CodetApp {
                     ui.painter().rect_filled(rect, 7, egui::Color32::from_rgb(44, 72, 104));
                     draw_icon(ui, rect.shrink(6.0), UiIcon::Code, egui::Color32::from_rgb(157, 204, 255));
                     response.on_hover_text("Lorkhan Codet");
-                    ui.label(egui::RichText::new("Lorkhan Codet").strong().size(UI_EMPHASIS).color(palette::TEXT));
+                    ui.label(egui::RichText::new("Lorkhan Codet").strong().size(UI_EMPHASIS).color(theme::palette::TEXT_PRIMARY));
                     ui.add_space(12.0);
                     // Menus
                     ui.menu_button(
@@ -2339,17 +1982,17 @@ impl CodetApp {
                             self.show_sidebar = true;
                         }
                         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 3.5, palette::SUCCESS);
-                        ui.label(egui::RichText::new("Listo").size(UI_LABEL).color(palette::SUCCESS));
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, theme::palette::SUCCESS);
+                        ui.label(egui::RichText::new("Listo").size(UI_LABEL).color(theme::palette::SUCCESS));
                     });
                 });
             });
         egui::TopBottomPanel::top("workspace_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(palette::HEADER)
+                    .fill(theme::palette::BG_PRIMARY)
                     .inner_margin(egui::Margin::symmetric(16, 6))
-                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+                    .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER)),
             )
             .show_inside(root_ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2359,17 +2002,17 @@ impl CodetApp {
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "Sin proyecto".into());
-                    if icon_action(ui, UiIcon::Folder, &project, palette::TEXT).clicked()
+                    if icon_action(ui, UiIcon::Folder, &project, theme::palette::TEXT_PRIMARY).clicked()
                         && let Some(p) = rfd::FileDialog::new().pick_folder() {
                             self.open_workspace(p);
                         }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_action(ui, UiIcon::Debug, "Depurar", palette::MUTED).clicked() {
+                        if icon_action(ui, UiIcon::Debug, "Depurar", theme::palette::TEXT_MUTED).clicked() {
                             self.show_bottom_panel = true;
                             self.bottom_panel = PanelTab::Debug;
                             self.status = "Panel de depuración (configuración manual)".into();
                         }
-                        if icon_action(ui, UiIcon::Play, "Ejecutar", palette::SUCCESS).clicked() {
+                        if icon_action(ui, UiIcon::Play, "Ejecutar", theme::palette::SUCCESS).clicked() {
                             self.run_project_command();
                         }
                     });
@@ -2380,9 +2023,9 @@ impl CodetApp {
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(palette::HEADER)
+                    .fill(theme::palette::BG_PRIMARY)
                     .inner_margin(egui::Margin::symmetric(14, 4))
-                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+                    .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER)),
             )
             .show_inside(root_ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2455,11 +2098,11 @@ impl CodetApp {
                 .resizable(true)
                 .default_height((ctx.screen_rect().height() * 0.22).clamp(100.0, 200.0))
                 .height_range(90.0..=(ctx.screen_rect().height() * 0.34).max(100.0))
-                .frame(egui::Frame::new().fill(palette::SURFACE)
+                .frame(egui::Frame::new().fill(theme::palette::BG_SECONDARY)
                     .corner_radius(8)
                     .outer_margin(egui::Margin { left: 0, right: 0, top: 10, bottom: 0 })
                     .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER)))
                 .show_inside(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
@@ -2470,7 +2113,7 @@ impl CodetApp {
                         let resp = ui.add(egui::Button::new(egui::RichText::new(label).size(UI_LABEL).color(col)).frame(false));
                         if active {
                             let r = resp.rect;
-                            ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0_f32, palette::ACCENT));
+                            ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0_f32, theme::palette::ACCENT));
                         }
                         if resp.clicked() { self.bottom_panel = tab; }
                     }
@@ -2605,7 +2248,7 @@ impl CodetApp {
         // Activity bar. Hover opens a temporary preview when the sidebar is hidden.
         let rail = egui::SidePanel::left("activity_bar")
             .resizable(false).exact_width(44.0)
-            .frame(egui::Frame::new().fill(palette::HEADER).inner_margin(egui::Margin::same(4)))
+            .frame(egui::Frame::new().fill(theme::palette::BG_PRIMARY).inner_margin(egui::Margin::same(4)))
             .show_inside(root_ui, |ui| {
                 for (mode, icon, label) in [
                     (SidebarMode::Explorer, UiIcon::Folder, "Explorador"),
@@ -2616,10 +2259,10 @@ impl CodetApp {
                     let (rect, response) = ui.allocate_exact_size(egui::vec2(36.0, 42.0), egui::Sense::click());
                     let active = self.show_sidebar && self.sidebar_mode == mode;
                     if active {
-                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0, palette::ACCENT);
+                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0, theme::palette::ACCENT);
                     }
                     draw_icon(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(22.0, 22.0)), icon,
-                        if active { palette::TEXT } else { palette::MUTED });
+                        if active { theme::palette::TEXT_PRIMARY } else { theme::palette::TEXT_MUTED });
                     if response.clicked() {
                         if active && !self.sidebar_preview { self.show_sidebar = false; }
                         else {
@@ -2646,11 +2289,11 @@ impl CodetApp {
                 .width_range(190.0..=(ctx.screen_rect().width() * 0.38).clamp(210.0, 440.0))
                 .frame(
                     egui::Frame::new()
-                        .fill(palette::SURFACE)
+                        .fill(theme::palette::BG_SECONDARY)
                         .corner_radius(8)
                         .outer_margin(egui::Margin { left: 0, right: 8, top: 0, bottom: 0 })
                         .inner_margin(egui::Margin::same(12))
-                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)),
+                        .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER)),
                 )
                 .show_inside(root_ui, |ui| {
                     // Keep navigation in a compact menu so the tree gets the full width.
@@ -2661,7 +2304,7 @@ impl CodetApp {
                             SidebarMode::Git => "CONTROL DE VERSIONES",
                             SidebarMode::Extensions => "LENGUAJES",
                         };
-                        ui.label(egui::RichText::new(title).size(UI_LABEL).strong().color(palette::TEXT));
+                        ui.label(egui::RichText::new(title).size(UI_LABEL).strong().color(theme::palette::TEXT_PRIMARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.menu_button("•••", |ui| {
                                 for (mode, label) in [
@@ -2719,7 +2362,7 @@ impl CodetApp {
                                             let icon_rect = egui::Rect::from_center_size(icon_rect.center(), egui::vec2(15.0, 15.0));
                                             draw_icon(ui, icon_rect, icon, color);
                                             let response = ui.selectable_label(active, egui::RichText::new(&entry.name)
-                                                .size(UI_FILE_LABEL).color(palette::TEXT)).union(icon_response);
+                                                .size(UI_FILE_LABEL).color(theme::palette::TEXT_PRIMARY)).union(icon_response);
                                             if response.clicked() {
                                                 if entry.is_dir {
                                                     if !self.collapsed_dirs.remove(&entry.path) {
@@ -2733,12 +2376,12 @@ impl CodetApp {
                                 });
                             } else {
                                 ui.add_space(4.0);
-                                ui.label(egui::RichText::new("Sin carpeta abierta").size(UI_LABEL).color(palette::MUTED));
+                                ui.label(egui::RichText::new("Sin carpeta abierta").size(UI_LABEL).color(theme::palette::TEXT_MUTED));
                             }
                             ui.add_space(10.0);
                             ui.separator();
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new("ESTRUCTURA").size(UI_LABEL).color(palette::MUTED).strong());
+                            ui.label(egui::RichText::new("ESTRUCTURA").size(UI_LABEL).color(theme::palette::TEXT_MUTED).strong());
                             for (mode, label) in [(SidebarMode::Search, "Buscar"),
                                 (SidebarMode::Git, "Control de versiones")] {
                                 if ui.add(egui::Button::new(label).frame(false)).clicked() {
@@ -2775,7 +2418,7 @@ impl CodetApp {
                         }
                         SidebarMode::Git => {
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Estado del repositorio").size(UI_LABEL).color(palette::MUTED));
+                                ui.label(egui::RichText::new("Estado del repositorio").size(UI_LABEL).color(theme::palette::TEXT_MUTED));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("Actualizar").clicked() { self.refresh_git_status(); }
                                 });
@@ -2791,7 +2434,7 @@ impl CodetApp {
                         }
                         SidebarMode::Extensions => {
                             ui.add_space(8.0);
-                            ui.label(egui::RichText::new("LENGUAJES INTEGRADOS").size(UI_CAPTION).strong().color(palette::MUTED));
+                            ui.label(egui::RichText::new("LENGUAJES INTEGRADOS").size(UI_CAPTION).strong().color(theme::palette::TEXT_MUTED));
                             ui.add_space(6.0);
                             egui::ScrollArea::vertical().id_salt("languages").show(ui, |ui| {
                                 for (name, extension, lsp) in [
@@ -2803,16 +2446,16 @@ impl CodetApp {
                                     ("TOML", "toml", false), ("Bash", "sh", false),
                                 ] {
                                     let (icon, color) = file_icon(Path::new(extension).with_extension(extension).as_path());
-                                    egui::Frame::new().fill(palette::BADGE).corner_radius(5)
+                                    egui::Frame::new().fill(theme::palette::BG_TERTIARY).corner_radius(5)
                                         .inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
                                             draw_icon(ui, rect.shrink(2.0), icon, color);
                                             ui.vertical(|ui| {
-                                                ui.label(egui::RichText::new(name).size(UI_LABEL).color(palette::TEXT));
+                                                ui.label(egui::RichText::new(name).size(UI_LABEL).color(theme::palette::TEXT_PRIMARY));
                                                 ui.label(egui::RichText::new(if lsp { "Sintaxis · LSP opcional" } else { "Sintaxis" })
-                                                    .size(UI_META).color(palette::MUTED));
+                                                    .size(UI_META).color(theme::palette::TEXT_MUTED));
                                             });
                                         });
                                     });
@@ -2839,7 +2482,7 @@ impl CodetApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette::EDITOR)
+                    .fill(theme::palette::BG_PRIMARY)
                     .corner_radius(8)
                     .inner_margin(egui::Margin::same(0)),
             )
@@ -2848,8 +2491,8 @@ impl CodetApp {
                     egui::SidePanel::right("split_editor")
                         .resizable(true).default_width(ui.available_width() * 0.47)
                         .width_range(180.0..=(ui.available_width() * 0.70).max(180.0))
-                        .frame(egui::Frame::new().fill(palette::EDITOR)
-                            .stroke(egui::Stroke::new(1.0_f32, palette::BORDER)).inner_margin(8))
+                        .frame(egui::Frame::new().fill(theme::palette::BG_PRIMARY)
+                            .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER)).inner_margin(8))
                         .show_inside(ui, |ui| {
                             let mut selected = tab;
                             ui.horizontal(|ui| {
@@ -2906,7 +2549,7 @@ impl CodetApp {
                         let cursor_line = file.cursor.line;
                         let minimap_lines = &file.minimap_lines;
                         egui::SidePanel::right("minimap").exact_width(68.0).resizable(false)
-                            .frame(egui::Frame::new().fill(palette::HEADER).inner_margin(4))
+                            .frame(egui::Frame::new().fill(theme::palette::BG_PRIMARY).inner_margin(4))
                             .show_inside(ui, |ui| {
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::vec2(ui.available_width(), ui.available_height()), egui::Sense::click_and_drag());
@@ -2916,11 +2559,11 @@ impl CodetApp {
                                     let x = rect.left() + (indent as f32 * 1.2).min(rect.width());
                                     let end = (x + trimmed_len as f32 * 1.2).min(rect.right());
                                     if end > x { ui.painter().line_segment([egui::pos2(x, y), egui::pos2(end, y)],
-                                        egui::Stroke::new(1.0_f32, palette::MUTED)); }
+                                        egui::Stroke::new(1.0_f32, theme::palette::TEXT_MUTED)); }
                                 }
                                 let y = rect.top() + cursor_line as f32 * step;
                                 ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left(), y),
-                                    egui::vec2(rect.width(), step.max(3.0))), 1, palette::ACCENT);
+                                    egui::vec2(rect.width(), step.max(3.0))), 1, theme::palette::ACCENT);
                                 if let Some(pos) = response.interact_pointer_pos() {
                                     let line = ((pos.y - rect.top()) / step.max(0.01)) as usize;
                                     scroll_target = Some(line.min(line_count.saturating_sub(1)));
@@ -2939,19 +2582,19 @@ impl CodetApp {
                     ui.horizontal(|ui| {
                         ui.add_space(48.0);
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("Lorkhan Codet").size(UI_BRAND).color(palette::TEXT));
-                            ui.label(egui::RichText::new("Tu entorno de desarrollo").size(UI_SUBTITLE).color(palette::MUTED));
+                            ui.label(egui::RichText::new("Lorkhan Codet").size(UI_BRAND).color(theme::palette::TEXT_PRIMARY));
+                            ui.label(egui::RichText::new("Tu entorno de desarrollo").size(UI_SUBTITLE).color(theme::palette::TEXT_MUTED));
                             ui.add_space(24.0);
-                            ui.label(egui::RichText::new("Iniciar").size(UI_HEADING).color(palette::TEXT));
+                            ui.label(egui::RichText::new("Iniciar").size(UI_HEADING).color(theme::palette::TEXT_PRIMARY));
                             if ui.link("Abrir carpeta…").clicked()
                                 && let Some(p) = rfd::FileDialog::new().pick_folder() { self.open_workspace(p); }
                             if ui.link("Abrir archivo…").clicked()
                                 && let Some(p) = rfd::FileDialog::new().pick_file() { let _ = self.open_file(p); }
                             if ui.link("Nuevo archivo").clicked() { self.create_file(); }
                             ui.add_space(18.0);
-                            ui.label(egui::RichText::new("Proyectos recientes").size(UI_HEADING).color(palette::TEXT));
+                            ui.label(egui::RichText::new("Proyectos recientes").size(UI_HEADING).color(theme::palette::TEXT_PRIMARY));
                             let recent = self.recent_workspaces.clone();
-                            if recent.is_empty() { ui.label(egui::RichText::new("No hay proyectos recientes").color(palette::MUTED)); }
+                            if recent.is_empty() { ui.label(egui::RichText::new("No hay proyectos recientes").color(theme::palette::TEXT_MUTED)); }
                             for path in recent {
                                 if ui.link(path.display().to_string()).clicked() && path.is_dir() { self.open_workspace(path); }
                             }
@@ -2961,7 +2604,7 @@ impl CodetApp {
                 }
                 // tabs bar
                 egui::Frame::new()
-                    .fill(palette::EDITOR)
+                    .fill(theme::palette::BG_PRIMARY)
                     .inner_margin(egui::Margin {
                         left: 6,
                         right: 6,
@@ -2977,9 +2620,9 @@ impl CodetApp {
                                 let title = self.open_files[i].title();
                                 let active = i == self.active_tab;
                                 let (bg, text_col) = if active {
-                                    (palette::BADGE, palette::TEXT)
+                                    (theme::palette::BG_TERTIARY, theme::palette::TEXT_PRIMARY)
                                 } else {
-                                    (palette::SURFACE, palette::MUTED)
+                                    (theme::palette::BG_SECONDARY, theme::palette::TEXT_MUTED)
                                 };
                                 let frame = egui::Frame::new()
                                     .fill(bg)
@@ -2988,7 +2631,7 @@ impl CodetApp {
                                 let tab_frame = frame.show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let (icon, color) = self.open_files[i].path.as_deref()
-                                            .map(file_icon).unwrap_or((UiIcon::File, palette::MUTED));
+                                            .map(file_icon).unwrap_or((UiIcon::File, theme::palette::TEXT_MUTED));
                                         let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::click());
                                         draw_icon(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(15.0, 15.0)), icon, color);
                                         if response.clicked() { to_activate = Some(i); }
@@ -3024,7 +2667,7 @@ impl CodetApp {
                                     let rect = tab_frame.response.rect;
                                     ui.painter().line_segment(
                                         [rect.left_top(), rect.right_top()],
-                                        egui::Stroke::new(2.0_f32, palette::ACCENT),
+                                        egui::Stroke::new(2.0_f32, theme::palette::ACCENT),
                                     );
                                 }
                             }
@@ -3040,9 +2683,9 @@ impl CodetApp {
                 // search / goto bars
                 if self.show_search || self.show_goto_line {
                     egui::Frame::new()
-                        .fill(palette::HEADER)
+                        .fill(theme::palette::BG_PRIMARY)
                         .inner_margin(egui::Margin::symmetric(10, 6))
-                        .stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER))
                         .show(ui, |ui| {
                             if self.show_search {
                                 ui.horizontal(|ui| {
@@ -3194,7 +2837,7 @@ impl CodetApp {
                     .map(|f| f.is_dirty())
                     .unwrap_or(false);
                 egui::Frame::new()
-                    .fill(palette::EDITOR)
+                    .fill(theme::palette::BG_PRIMARY)
                     .inner_margin(egui::Margin {
                         left: 10,
                         right: 10,
@@ -3210,7 +2853,7 @@ impl CodetApp {
                                     path_display.replace(std::path::MAIN_SEPARATOR, "  ›  ")
                                 })
                                 .size(UI_LABEL)
-                                .color(palette::MUTED),
+                                .color(theme::palette::TEXT_MUTED),
                             );
                             if is_dirty {
                                 ui.label(
@@ -3250,7 +2893,7 @@ impl CodetApp {
                 let total_lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
                 let editor_frame =
                     egui::Frame::new()
-                        .fill(palette::EDITOR)
+                        .fill(theme::palette::BG_PRIMARY)
                         .inner_margin(egui::Margin {
                             left: 8,
                             right: 12,
@@ -3281,7 +2924,7 @@ impl CodetApp {
                                             if line_numbers {
                                                 ui.painter().text(egui::pos2(rect.right() - 17.0, rect.center().y),
                                                     egui::Align2::RIGHT_CENTER, (line + 1).to_string(), font.clone(),
-                                                    if line == self.open_files[active].cursor.line { palette::TEXT } else { palette::MUTED });
+                                                    if line == self.open_files[active].cursor.line { theme::palette::TEXT_PRIMARY } else { theme::palette::TEXT_MUTED });
                                             }
                                             if fold_starts.contains(&line) {
                                                 let folded = self.open_files[active].folded.contains(&line);
@@ -3291,7 +2934,7 @@ impl CodetApp {
                                                 } else {
                                                     vec![center + egui::vec2(-4.0, -2.5), center + egui::vec2(4.0, -2.5), center + egui::vec2(0.0, 3.0)]
                                                 };
-                                                ui.painter().add(egui::Shape::convex_polygon(points, palette::MUTED, egui::Stroke::NONE));
+                                                ui.painter().add(egui::Shape::convex_polygon(points, theme::palette::TEXT_MUTED, egui::Stroke::NONE));
                                                 if response.clicked() { toggle = Some(line); }
                                                 response.on_hover_text("Plegar o desplegar bloque");
                                             }
@@ -3458,7 +3101,7 @@ impl CodetApp {
                                             cols
                                         })
                                         .collect();
-                                    let guide_color = palette::BORDER;
+                                    let guide_color = theme::palette::BORDER;
                                     let char_w = ui.fonts(|f| {
                                         f.glyph_width(
                                             &egui::FontId::new(
@@ -3645,7 +3288,7 @@ impl CodetApp {
                                         egui::Area::new(egui::Id::new("completion_popup"))
                                             .order(egui::Order::Foreground).movable(false).fixed_pos(popup_pos)
                                             .show(ctx, |ui| {
-                                                egui::Frame::new().fill(palette::SURFACE).stroke(egui::Stroke::new(1.0_f32, palette::BORDER))
+                                                egui::Frame::new().fill(theme::palette::BG_SECONDARY).stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER))
                                                     .inner_margin(6).show(ui, |ui| {
                                                         ui.set_min_width(240.0);
                                                         egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
