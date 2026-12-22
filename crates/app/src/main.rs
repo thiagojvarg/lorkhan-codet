@@ -890,8 +890,11 @@ impl CodetApp {
                     f.last_saved_text = text;
                     f.cursor = f.buffer.clamp_pos(cursor);
                     f.undo.clear();
+                    f.folded.clear();
+                    f.reparse_syntax();
                     f.last_disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
                     self.status = "Formateado".into();
+                    self.notify_file_changed(tab);
                 }
             }
             Err(e) => {
@@ -1121,6 +1124,8 @@ impl CodetApp {
                             f.cursor = f.buffer.clamp_pos(cursor);
                             f.last_disk_mtime = Some(mtime);
                             f.dirty_on_disk = false;
+                            f.folded.clear();
+                            f.reparse_syntax();
                         }
                     } else if mtime != last && f.is_dirty() {
                         f.dirty_on_disk = true;
@@ -2635,15 +2640,14 @@ impl CodetApp {
                                             let opts = SearchOptions {
                                                 case_sensitive: self.search_case_sensitive,
                                             };
-                                            let count = replace_all(
-                                                &mut self.open_files[tab].buffer,
-                                                &q,
-                                                &r,
-                                                &opts,
-                                            );
+                                            let mut buffer = self.open_files[tab].buffer.clone();
+                                            let count = replace_all(&mut buffer, &q, &r, &opts);
+                                            if count > 0 {
+                                                let cursor = buffer.pos_to_char(self.open_files[tab].cursor);
+                                                self.commit_text(tab, buffer.text(), cursor);
+                                            }
                                             self.search_status = format!("{count} reemplazos");
                                             self.status = self.search_status.clone();
-                                            self.open_files[tab].undo.clear();
                                         }
                                     if ui.button("Cerrar").clicked() {
                                         self.show_search = false;
@@ -4190,7 +4194,7 @@ fn syntax_highlight_layout(
             i += 1;
             while i < chars.len() {
                 if chars[i] == '\\' {
-                    i += 2;
+                    i = (i + 2).min(chars.len());
                     continue;
                 }
                 if chars[i] == quote {

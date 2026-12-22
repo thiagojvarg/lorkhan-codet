@@ -19,51 +19,49 @@ pub fn find_in_buffer(buffer: &TextBuffer, needle: &str, opts: &SearchOptions) -
     let mut matches = Vec::new();
 
     if opts.case_sensitive {
-        let mut start = 0usize;
-        while let Some(pos) = haystack[start..].find(needle) {
-            let abs = start + pos;
-            let start_char = haystack[..abs].chars().count();
-            let end_char = start_char + needle.chars().count();
+        let mut byte_end = 0;
+        let mut char_end = 0;
+        for (byte_start, matched) in haystack.match_indices(needle) {
+            let start_char = char_end + haystack[byte_end..byte_start].chars().count();
+            let end_char = start_char + matched.chars().count();
             matches.push(SearchMatch {
                 start_char,
                 end_char,
             });
-            // advance by one byte at char boundary after abs
-            let mut next = abs + needle.len();
-            if next == abs {
-                next += 1;
-            }
-            if next > haystack.len() {
-                break;
-            }
-            start = next;
+            byte_end = byte_start + matched.len();
+            char_end = end_char;
         }
     } else {
-        let needle_lower = needle.to_lowercase();
-        let hay_lower = haystack.to_lowercase();
-        // Map byte offsets in lowered string to char indices by scanning original.
-        // Simpler: operate on char vectors for correctness with unicode case folding length differences?
-        // For v1 UTF-8 common case, use lowercase char-by-char scan.
-        let hay_chars: Vec<char> = haystack.chars().collect();
-        let hay_lower_chars: Vec<char> = hay_lower.chars().collect();
-        let needle_chars: Vec<char> = needle_lower.chars().collect();
-        if needle_chars.is_empty() {
-            return matches;
-        }
-        let mut i = 0usize;
-        while i + needle_chars.len() <= hay_lower_chars.len() {
-            if hay_lower_chars[i..i + needle_chars.len()] == needle_chars[..] {
-                matches.push(SearchMatch {
-                    start_char: i,
-                    end_char: i + needle_chars.len(),
+        let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+        let mut lowered = Vec::new();
+        // Only original character boundaries may delimit a match.
+        let mut boundaries = vec![Some(0)];
+        for (index, ch) in haystack.chars().enumerate() {
+            let lower: Vec<char> = ch.to_lowercase().collect();
+            for (part, c) in lower.iter().enumerate() {
+                lowered.push(*c);
+                boundaries.push(if part + 1 == lower.len() {
+                    Some(index + 1)
+                } else {
+                    None
                 });
-                i += needle_chars.len().max(1);
+            }
+        }
+        let mut i = 0;
+        while i + needle_chars.len() <= lowered.len() {
+            let end = i + needle_chars.len();
+            if let (Some(start_char), Some(end_char)) = (boundaries[i], boundaries[end])
+                && lowered[i..end] == needle_chars
+            {
+                matches.push(SearchMatch {
+                    start_char,
+                    end_char,
+                });
+                i = end;
             } else {
                 i += 1;
             }
         }
-        // suppress unused warning
-        let _ = &hay_chars;
     }
     matches
 }
@@ -97,6 +95,18 @@ mod tests {
         assert_eq!(ms.len(), 2);
         assert_eq!(ms[0].start_char, 0);
         assert_eq!(ms[1].start_char, 5);
+    }
+
+    #[test]
+    fn unicode_matches_keep_original_character_offsets() {
+        let mut b = TextBuffer::from_text("İx İx");
+        assert_eq!(
+            find_in_buffer(&b, "x", &SearchOptions::default())[0].start_char,
+            1
+        );
+        assert_eq!(replace_all(&mut b, "İ", "A", &SearchOptions::default()), 2);
+        assert_eq!(b.text(), "Ax Ax");
+        assert!(find_in_buffer(&b, "", &SearchOptions::default()).is_empty());
     }
 
     #[test]
