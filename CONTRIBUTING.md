@@ -12,7 +12,7 @@ Gracias por tu interés en mejorar Lorkhan Codet. El proyecto está en beta y la
 
 Requisitos:
 
-- Rust 1.88 o posterior (edición 2024).
+- Rust 1.90 o posterior (edición 2024).
 - Bibliotecas de desarrollo gráficas de tu sistema. En Debian/Ubuntu:
 
 ```bash
