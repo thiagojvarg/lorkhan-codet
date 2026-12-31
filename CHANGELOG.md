@@ -18,6 +18,7 @@ Todos los cambios notables de Lorkhan Codet se documentan en este archivo.
 - Los archivos temporales privados se crean directamente con permisos `0600` en Unix y la escritura atómica ya no elimina el destino antes de renombrar en Windows.
 - La lista de archivos del proyecto conserva nombres no UTF-8 en Unix.
 - El explorador y el listado recursivo siguen directorios enlazados (symlinks) sin entrar en ciclos, ignoran enlaces rotos y omiten directorios ilegibles.
+- Dependencias: `zbus` 5.19.2 y `zvariant` 5.15.2 corrigen RUSTSEC-2026-0724, RUSTSEC-2026-0740 y RUSTSEC-2026-0741 (`cargo audit` sin vulnerabilidades).
 - La versión mínima de Rust se actualizó a 1.90 (requerida por dependencias transitivas) y la CI la verifica explícitamente.
 
 ## [0.1.0-beta.1] - 2026-12-21

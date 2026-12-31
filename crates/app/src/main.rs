@@ -3634,9 +3634,11 @@ impl CodetApp {
                     );
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new("Diagnóstico local (no se envía nada a ningún servidor):")
-                            .size(UI_LABEL)
-                            .color(theme::palette::TEXT_MUTED),
+                        egui::RichText::new(
+                            "Diagnóstico local (no se envía nada a ningún servidor):",
+                        )
+                        .size(UI_LABEL)
+                        .color(theme::palette::TEXT_MUTED),
                     );
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
