@@ -21,7 +21,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
-use theme::{UiIcon, apply_theme, draw_icon, file_icon, icon_action, icon_tool, sync_ui_scale};
+use theme::{
+    UiIcon, apply_theme, bottom_tab_button, draw_icon, file_icon, icon_action, icon_tool,
+    render_output_panel, render_terminal, sync_ui_scale, toolbar_icon_button,
+};
 use workspace::{FileEntry, list_project_files, read_dir_tree};
 
 // Tipografía - usar theme::typography
@@ -2105,61 +2108,37 @@ impl CodetApp {
                     .stroke(egui::Stroke::new(1.0_f32, theme::palette::BORDER)))
                 .show_inside(root_ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let diag_count: usize = self.lsp.all_diagnostics().len();
-                    for (tab, label) in [(PanelTab::Terminal, "Terminal".to_string()), (PanelTab::Output, "Salida".to_string()), (PanelTab::Problems, if diag_count > 0 { format!("Problemas ({})", diag_count) } else { "Problemas".to_string() }), (PanelTab::Debug, "Depuración".to_string())] {
+                    for (tab, label) in [(PanelTab::Terminal, "Terminal"), (PanelTab::Output, "Salida"), (PanelTab::Problems, "Problemas"), (PanelTab::Debug, "Depuración")] {
                         let active = self.bottom_panel == tab;
-                        let col = if active { egui::Color32::from_rgb(232,236,242) } else { egui::Color32::from_rgb(138,146,158) };
-                        let resp = ui.add(egui::Button::new(egui::RichText::new(label).size(UI_LABEL).color(col)).frame(false));
-                        if active {
-                            let r = resp.rect;
-                            ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0_f32, theme::palette::ACCENT));
+                        let count = if tab == PanelTab::Problems && diag_count > 0 {
+                            Some(diag_count)
+                        } else {
+                            None
+                        };
+                        if bottom_tab_button(ui, label, active, count).clicked() {
+                            self.bottom_panel = tab;
                         }
-                        if resp.clicked() { self.bottom_panel = tab; }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new("×").size(UI_EMPHASIS).color(egui::Color32::from_rgb(150,158,170))).frame(false)).clicked() {
+                        if toolbar_icon_button(ui, UiIcon::Close, "Cerrar panel", 28.0).clicked() {
                             self.show_bottom_panel = false;
                         }
-
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 match self.bottom_panel {
                     PanelTab::Terminal => {
-                        let avail = ui.available_height();
-                        egui::ScrollArea::vertical().id_salt("term_scroll").max_height((avail - 50.0).clamp(20.0, 120.0)).stick_to_bottom(true).show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(&mut self.terminal_output)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(1)
-                                .frame(false)
-                                .lock_focus(false));
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("$").monospace().color(egui::Color32::from_rgb(122, 180, 255)));
-                            let resp = ui.add(egui::TextEdit::singleline(&mut self.terminal_input).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).hint_text("Ejecutar comando..."));
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                self.run_terminal_command();
-                            }
-                        });
+                        let submitted = render_terminal(ui, &mut self.terminal_output, &mut self.terminal_input);
+                        if submitted {
+                            self.run_terminal_command();
+                        }
                     }
                     PanelTab::Output => {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Salida de compilación / ejecución").size(UI_LABEL).color(egui::Color32::from_rgb(146,153,166)));
-                            if ui.small_button("Limpiar").clicked() { self.output_text.clear(); }
-                        });
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical().id_salt("out_scroll").show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(&mut self.output_text)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(8)
-                                .frame(false));
-                        });
+                        render_output_panel(ui, &mut self.output_text, "Salida de compilación / ejecución", "Limpiar");
                     }
                     PanelTab::Problems => {
                         ui.horizontal(|ui| {

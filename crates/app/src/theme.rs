@@ -757,6 +757,291 @@ pub fn tab_item_frame(active: bool) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(10, 4))
 }
 
+/// Botón primario moderno (acciones principales: Guardar, Ejecutar, etc.)
+#[allow(dead_code)]
+pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    use crate::theme::palette::*;
+    use crate::theme::spacing::RADIUS_MD;
+
+    let font = typography::proportional(14.0);
+    let padding = egui::vec2(16.0, 10.0);
+    let text_size = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), font.clone(), TEXT_INVERSE)
+            .size()
+    });
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(text_size.x + padding.x * 2.0, text_size.y + padding.y * 2.0),
+        egui::Sense::click(),
+    );
+
+    let (bg, fg) = if response.is_pointer_button_down_on() || response.hovered() {
+        (ACCENT_HOVER, TEXT_INVERSE)
+    } else {
+        (ACCENT, TEXT_INVERSE)
+    };
+
+    ui.painter().rect_filled(rect, RADIUS_MD, bg);
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Botón secundario moderno (acciones secundarias: Cancelar, Limpiar, etc.)
+#[allow(dead_code)]
+pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    use crate::theme::palette::*;
+    use crate::theme::spacing::RADIUS_MD;
+
+    let font = typography::proportional(14.0);
+    let padding = egui::vec2(16.0, 10.0);
+    let text_size = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), font.clone(), TEXT_PRIMARY)
+            .size()
+    });
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(text_size.x + padding.x * 2.0, text_size.y + padding.y * 2.0),
+        egui::Sense::click(),
+    );
+
+    let (bg, fg, border_color) = if response.is_pointer_button_down_on() {
+        (BG_ACTIVE, TEXT_PRIMARY, ACCENT)
+    } else if response.hovered() {
+        (BG_HOVER, TEXT_PRIMARY, ACCENT)
+    } else {
+        (BG_TERTIARY, TEXT_SECONDARY, BORDER)
+    };
+
+    ui.painter().rect_filled(rect, RADIUS_MD, bg);
+    ui.painter().rect_stroke(
+        rect,
+        RADIUS_MD,
+        egui::Stroke::new(1.0_f32, border_color),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Botón ghost (solo texto, para acciones sutiles)
+pub fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    use crate::theme::palette::*;
+    use crate::theme::spacing::RADIUS_SM;
+
+    let font = typography::proportional(13.0);
+    let padding = egui::vec2(12.0, 6.0);
+    let text_size = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), font.clone(), TEXT_SECONDARY)
+            .size()
+    });
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(text_size.x + padding.x * 2.0, text_size.y + padding.y * 2.0),
+        egui::Sense::click(),
+    );
+
+    let (bg, fg) = if response.is_pointer_button_down_on() || response.hovered() {
+        (BG_HOVER, TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, TEXT_SECONDARY)
+    };
+
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, RADIUS_SM, bg);
+    }
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Botón de icono en toolbar (activity bar, tab close, etc.)
+pub fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    icon: UiIcon,
+    tooltip: &str,
+    size: f32,
+) -> egui::Response {
+    use crate::theme::palette::*;
+    use crate::theme::spacing::RADIUS_SM;
+
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let (bg, fg) = if response.is_pointer_button_down_on() {
+        (BG_ACTIVE, TEXT_PRIMARY)
+    } else if response.hovered() {
+        (BG_HOVER, TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, TEXT_SECONDARY)
+    };
+
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, RADIUS_SM, bg);
+    }
+    draw_icon(ui, rect.shrink(8.0), icon, fg);
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Botón de pestaña inferior (bottom panel tabs)
+pub fn bottom_tab_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    count: Option<usize>,
+) -> egui::Response {
+    use crate::theme::palette::*;
+
+    let font = typography::proportional(13.0);
+    let display_label = if let Some(n) = count {
+        format!("{} ({})", label, n)
+    } else {
+        label.to_string()
+    };
+    let text_size = ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(
+                display_label.clone(),
+                font.clone(),
+                if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            )
+            .size()
+    });
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(text_size.x + 24.0, 32.0), egui::Sense::click());
+
+    if active {
+        ui.painter().rect_filled(rect, 0.0, BG_SECONDARY);
+        ui.painter().line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            egui::Stroke::new(2.0_f32, ACCENT),
+        );
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 0.0, BG_HOVER);
+    }
+
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        display_label,
+        font,
+        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Renderiza la terminal moderna. Retorna true si se envió un comando.
+pub fn render_terminal(ui: &mut egui::Ui, output: &mut String, input: &mut String) -> bool {
+    use crate::theme::palette::*;
+    use crate::theme::spacing::RADIUS_MD;
+
+    let avail = ui.available_height();
+    let mut submitted = false;
+
+    // Output area
+    egui::Frame::new()
+        .fill(BG_PRIMARY)
+        .corner_radius(RADIUS_MD)
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_min_height((avail - 60.0).clamp(100.0, 300.0));
+            egui::ScrollArea::vertical()
+                .id_salt("term_output")
+                .stick_to_bottom(true)
+                .max_height((avail - 60.0).clamp(100.0, 300.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::TextEdit::multiline(output)
+                            .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(1)
+                            .frame(false)
+                            .interactive(false)
+                            .text_color(TEXT_PRIMARY),
+                    );
+                });
+        });
+
+    ui.add_space(8.0);
+
+    // Input line with prompt
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        // Prompt
+        ui.label(
+            egui::RichText::new("❯")
+                .font(egui::FontId::new(14.0, egui::FontFamily::Monospace))
+                .color(ACCENT),
+        );
+        ui.add_space(8.0);
+
+        // Input field
+        let resp = ui.add(
+            egui::TextEdit::singleline(input)
+                .font(egui::FontId::new(14.0, egui::FontFamily::Monospace))
+                .desired_width(f32::INFINITY)
+                .hint_text("Ejecutar comando...")
+                .frame(true),
+        );
+
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let cmd = input.trim().to_string();
+            if !cmd.is_empty() {
+                submitted = true;
+                input.clear();
+            }
+        }
+
+        // Focus the input on first render
+        if !ui.memory(|m| m.has_focus(resp.id)) {
+            resp.request_focus();
+        }
+    });
+
+    submitted
+}
+
+/// Renderiza un panel de output (compilación, etc.)
+pub fn render_output_panel(ui: &mut egui::Ui, text: &mut String, title: &str, clear_label: &str) {
+    use crate::theme::palette::*;
+    use crate::theme::spacing::RADIUS_MD;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(title)
+                .size(typography::SIZE_LABEL)
+                .color(TEXT_SECONDARY),
+        );
+        if ghost_button(ui, clear_label).clicked() {
+            text.clear();
+        }
+    });
+
+    ui.add_space(4.0);
+
+    egui::Frame::new()
+        .fill(BG_PRIMARY)
+        .corner_radius(RADIUS_MD)
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("output_scroll")
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::TextEdit::multiline(text)
+                            .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(10)
+                            .frame(false)
+                            .text_color(TEXT_PRIMARY),
+                    );
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
