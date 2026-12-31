@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.lorkhan.codet</id>
+  <name>Lorkhan Codet</name>
+  <summary>Un editor de código nativo en Rust, ligero y personalizable</summary>
+  <description>
+    <p>Lorkhan Codet reúne un editor con resaltado de sintaxis, explorador de archivos
+    y herramientas de navegación en una interfaz de escritorio inspirada en VS Code.
+    Está pensado para quienes buscan un entorno de desarrollo ligero y personalizable.</p>
+    <p>Características:</p>
+    <ul>
+      <li>Resaltado de sintaxis integrado para 14+ lenguajes</li>
+      <li>Terminal integrada real (PTY) con colores, Ctrl+C y scrollback</li>
+      <li>Cliente LSP con autocompletado, diagnósticos, ir a definición/referencias</li>
+      <li>Control de versiones: estado, stage, commit</li>
+      <li>Múltiples selecciones, plegado, snippets, minimapa</li>
+      <li>Búsqueda rápida de archivos (Ctrl+P) y global</li>
+      <li>Recuperación de cambios sin guardar tras cierre inesperado</li>
+    </ul>
+  </description>
+  <project_license>MIT</project_license>
+  <developer_name>Thiago J. Vargas</developer_name>
+  <url type="homepage">https://github.com/thiagojvarg/lorkhan-codet</url>
+  <url type="bugtracker">https://github.com/thiagojvarg/lorkhan-codet/issues</url>
+  <url type="help">https://github.com/thiagojvarg/lorkhan-codet#readme</url>
+  <url type="donate">https://github.com/sponsors/thiagojvarg</url>
+  <metadata_license>CC0-1.0</metadata_license>
+  <provides>
+    <binary>codet</binary>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/thiagojvarg/lorkhan-codet/main/docs/workbench-preview.png</image>
+      <caption>Ventana principal con editor, explorador y terminal</caption>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.0-beta.1" date="2026-12-21">
+      <description>Versión beta inicial</description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1" />
+  <categories>
+    <category>Development</category>
+    <category>IDE</category>
+    <category>TextEditor</category>
+  </categories>
+  <keywords>
+    <keyword>editor</keyword>
+    <keyword>code</keyword>
+    <keyword>rust</keyword>
+    <keyword>lsp</keyword>
+    <keyword>terminal</keyword>
+    <keyword>git</keyword>
+  </keywords>
+</component>

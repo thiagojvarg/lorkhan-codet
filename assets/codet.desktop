@@ -1,0 +1,18 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Lorkhan Codet
+GenericName=Code Editor
+Comment=Un editor de código nativo en Rust, ligero y personalizable
+Exec=codet %F
+Icon=codet
+Terminal=false
+Categories=Development;IDE;TextEditor;
+MimeType=inode/directory;text/plain;text/x-chdr;text/x-csrc;text/x-c++hdr;text/x-c++src;text/x-java;text/x-python;text/x-perl;text/x-sql;text/x-sh;text/x-cmake;text/x-makefile;text/x-rust;text/x-dsrc;application/json;application/xml;text/html;text/css;text/javascript;application/x-shellscript;
+StartupNotify=true
+StartupWMClass=codet
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=Nueva ventana
+Exec=codet --new-window

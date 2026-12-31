@@ -4,6 +4,31 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Un editor de código nativo en Rust, ligero y personalizable"
+homepage = "https://github.com/thiagojvarg/lorkhan-codet"
+repository = "https://github.com/thiagojvarg/lorkhan-codet"
+readme = "../../README.md"
+keywords = ["editor", "code", "rust", "lsp", "terminal", "git"]
+categories = ["development-tools", "command-line-utilities", "text-editors"]
+include = [
+  "src/**/*",
+  "Cargo.toml",
+  "README.md",
+  "LICENSE",
+]
+[package.metadata.deb]
+maintainer = "Thiago J. Vargas &lt;thiagojvarg@gmail.com&gt;"
+section = "devel"
+priority = "optional"
+depends = "libc6 (>= 2.31), libgcc-s1 (>= 10), libstdc++6 (>= 10), libx11-6, libxkbcommon0, libwayland-client0"
+[package.metadata.rpm]
+summary = "Native Rust code editor"
+license = "MIT"
+group = "Development/Tools"
+[package.metadata.appimage]
+name = "Lorkhan Codet"
+icon = "assets/icon.svg"
+desktop = "assets/codet.desktop"
 
 [dependencies]
 core_editor = { path = "../core_editor" }

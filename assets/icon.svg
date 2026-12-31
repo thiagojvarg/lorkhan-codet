@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="256" height="256" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+  <!-- Fondo: grafito oscuro #0D1015 -->
+  <rect width="256" height="256" rx="32" fill="#0D1015"/>
+  <!-- L geométrica: trazo azul #4A9EFF -->
+  <g transform="translate(64, 48)" fill="none" stroke="#4A9EFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Trazo vertical (barra del cursor / llave) -->
+    <path d="M 64 16 L 64 160"/>
+    <!-- Trazo horizontal (base) -->
+    <path d="M 64 160 L 128 160"/>
+    <!-- Corchete superior sugerido -->
+    <path d="M 48 16 L 64 16 L 64 32" opacity="0.6"/>
+    <!-- Llave inferior sugerida -->
+    <path d="M 128 144 L 128 160 L 144 160" opacity="0.6"/>
+  </g>
+  <!-- Punto de acento (cursor parpadeante) -->
+  <circle cx="192" cy="80" r="8" fill="#34D399" opacity="0.9"/>
+</svg>
