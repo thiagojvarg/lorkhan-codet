@@ -4,6 +4,7 @@ mod fs_utils;
 mod lsp;
 mod recovery;
 mod session;
+mod terminal;
 mod theme;
 mod workspace;
 
@@ -23,7 +24,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use theme::{
     UiIcon, apply_theme, bottom_tab_button, draw_icon, file_icon, icon_action, icon_tool,
-    render_output_panel, render_terminal, sync_ui_scale, toolbar_icon_button,
+    render_output_panel, sync_ui_scale, toolbar_icon_button,
 };
 use workspace::{FileEntry, list_project_files, read_dir_tree};
 
@@ -36,18 +37,60 @@ use theme::typography::{
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    for arg in &args {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!(
+                    "Lorkhan Codet {}\n\nUso:\n  codet [ARCHIVO|CARPETA]...\n\nAbre los archivos y carpetas indicados. Sin argumentos restaura la sesión anterior.",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            Some("-V" | "--version") => {
+                println!("Lorkhan Codet {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let startup_paths = parse_startup_paths(args);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([640.0, 400.0])
-            .with_title("Lorkhan Codet"),
+            .with_title("Lorkhan Codet")
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
         "Lorkhan Codet",
         options,
-        Box::new(|cc| Ok(Box::new(CodetApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = CodetApp::new(cc);
+            app.open_startup_paths(&startup_paths);
+            Ok(Box::new(app))
+        }),
     )
+}
+
+/// Separa argumentos de rutas: ignora flags desconocidas y normaliza a absolutas.
+fn parse_startup_paths(args: Vec<std::ffi::OsString>) -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    args.into_iter()
+        .filter_map(|arg| {
+            if arg.to_string_lossy().starts_with('-') {
+                return None;
+            }
+            let path = PathBuf::from(arg);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            };
+            path.exists().then_some(path)
+        })
+        .collect()
 }
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -282,7 +325,6 @@ enum SidebarMode {
 }
 
 struct CommandResult {
-    command: String,
     stdout: String,
     stderr: String,
     success: bool,
@@ -298,7 +340,6 @@ struct BackgroundState {
     scan_rx: Option<Receiver<(Vec<FileEntry>, Vec<PathBuf>)>>,
     git_rx: Option<Receiver<String>>,
     search_rx: Option<Receiver<(SearchResults, String)>>,
-    terminal_rx: Option<Receiver<CommandResult>>,
     run_rx: Option<Receiver<CommandResult>>,
     format_rx: Option<FormatJob>,
 }
@@ -349,8 +390,7 @@ struct CodetApp {
     show_bottom_panel: bool,
     show_sidebar: bool,
     sidebar_mode: SidebarMode,
-    terminal_output: String,
-    terminal_input: String,
+    terminal: terminal::TerminalState,
     output_text: String,
     git_output: String,
     // global search
@@ -478,8 +518,7 @@ impl CodetApp {
             show_bottom_panel: false,
             show_sidebar: true,
             sidebar_mode: SidebarMode::Explorer,
-            terminal_output: String::new(),
-            terminal_input: String::new(),
+            terminal: terminal::TerminalState::default(),
             output_text: String::new(),
             git_output: String::new(),
             global_search_query: String::new(),
@@ -498,8 +537,40 @@ impl CodetApp {
         }
     }
 
+    /// Abre rutas recibidas por línea de comandos (archivos y/o una carpeta).
+    fn open_startup_paths(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if path.is_dir() {
+                self.open_workspace(path.clone());
+            } else if path.is_file()
+                && let Err(error) = self.open_file(path.clone())
+            {
+                self.status = format!("No se pudo abrir {}: {error}", path.display());
+            }
+        }
+    }
+
+    /// Procesa archivos/carpetas arrastrados sobre la ventana.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        for file in dropped {
+            let Some(path) = file.path else { continue };
+            if path.is_dir() {
+                self.open_workspace(path);
+            } else if path.is_file()
+                && let Err(error) = self.open_file(path.clone())
+            {
+                self.status = format!("No se pudo abrir {}: {error}", path.display());
+            }
+        }
+    }
+
     fn open_workspace(&mut self, path: PathBuf) {
         self.lsp.reset();
+        self.terminal.reset();
         self.collapsed_dirs.clear();
         self.recent_workspaces.retain(|p| p != &path);
         self.recent_workspaces.insert(0, path.clone());
@@ -837,31 +908,6 @@ impl CodetApp {
         self.background.git_rx = Some(rx);
     }
 
-    fn run_terminal_command(&mut self) {
-        let cmd = self.terminal_input.trim().to_string();
-        if cmd.is_empty() {
-            return;
-        }
-        if self.background.terminal_rx.is_some() {
-            self.status = "Esperá a que termine el comando anterior".into();
-            return;
-        }
-        let cwd = self
-            .workspace_root
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        push_limited(&mut self.terminal_output, &format!("$ {cmd}\n"));
-        self.terminal_input.clear();
-        let (tx, rx) = channel();
-        let command = cmd.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(run_shell_command(&command, &cwd));
-        });
-        self.background.terminal_rx = Some(rx);
-        self.show_bottom_panel = true;
-        self.bottom_panel = PanelTab::Terminal;
-    }
-
     fn run_project_command(&mut self) {
         let cmd = self.config.run_command.trim().to_string();
         let cmd = if cmd.is_empty() {
@@ -982,13 +1028,6 @@ impl CodetApp {
                 Err(TryRecvError::Disconnected) => {}
             }
         }
-        if let Some(rx) = self.background.terminal_rx.take() {
-            match rx.try_recv() {
-                Ok(result) => self.finish_terminal_command(result),
-                Err(TryRecvError::Empty) => self.background.terminal_rx = Some(rx),
-                Err(TryRecvError::Disconnected) => {}
-            }
-        }
         if let Some(rx) = self.background.run_rx.take() {
             match rx.try_recv() {
                 Ok(result) => self.finish_project_command(result),
@@ -1005,25 +1044,6 @@ impl CodetApp {
                 Err(TryRecvError::Disconnected) => {}
             }
         }
-    }
-
-    fn finish_terminal_command(&mut self, result: CommandResult) {
-        if let Some(error) = result.error {
-            let msg = format!("error: {error}\n");
-            push_limited(&mut self.terminal_output, &msg);
-            push_limited(&mut self.output_text, &msg);
-            return;
-        }
-        push_limited(&mut self.terminal_output, &result.stdout);
-        push_limited(&mut self.terminal_output, &result.stderr);
-        push_limited(&mut self.output_text, &result.stdout);
-        push_limited(&mut self.output_text, &result.stderr);
-        if !result.success {
-            let status = format!("[salida: {}]\n", result.status);
-            push_limited(&mut self.output_text, &status);
-            push_limited(&mut self.terminal_output, &status);
-        }
-        let _ = result.command;
     }
 
     fn finish_project_command(&mut self, result: CommandResult) {
@@ -1299,6 +1319,10 @@ impl CodetApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
+        // Mientras la terminal tenga foco, las teclas van al shell (Ctrl+C, Ctrl+P, etc.).
+        if self.terminal.focused {
+            return;
+        }
         let mut save = false;
         let mut save_as = false;
         let mut open_file = false;
@@ -1707,7 +1731,6 @@ fn run_shell_command(command: &str, cwd: &Path) -> CommandResult {
     };
     match out {
         Ok(o) => CommandResult {
-            command: command.to_string(),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
             success: o.status.success(),
@@ -1715,7 +1738,6 @@ fn run_shell_command(command: &str, cwd: &Path) -> CommandResult {
             error: None,
         },
         Err(e) => CommandResult {
-            command: command.to_string(),
             stdout: String::new(),
             stderr: String::new(),
             success: false,
@@ -1756,8 +1778,13 @@ impl CodetApp {
         // The native scale is only available after the viewport starts.
         // Recalculate when the window moves between monitors as well.
         sync_ui_scale(ctx, self.config.ui_scale);
+        self.handle_dropped_files(ctx);
+        if !self.show_bottom_panel || self.bottom_panel != PanelTab::Terminal {
+            self.terminal.blur();
+        }
         self.handle_hotkeys(ctx);
         self.poll_background();
+        self.terminal.poll();
 
         if self.last_watch_poll.elapsed() > Duration::from_millis(500) {
             self.poll_watcher();
@@ -2132,10 +2159,12 @@ impl CodetApp {
                 ui.add_space(8.0);
                 match self.bottom_panel {
                     PanelTab::Terminal => {
-                        let submitted = render_terminal(ui, &mut self.terminal_output, &mut self.terminal_input);
-                        if submitted {
-                            self.run_terminal_command();
-                        }
+                        terminal::render_terminal(
+                            ui,
+                            &mut self.terminal,
+                            self.workspace_root.as_deref(),
+                            &self.config.terminal_shell,
+                        );
                     }
                     PanelTab::Output => {
                         render_output_panel(ui, &mut self.output_text, "Salida de compilación / ejecución", "Limpiar");
@@ -3474,7 +3503,21 @@ impl CodetApp {
                                     .hint_text("cargo check"),
                             );
                             ui.end_row();
+                            ui.label("Shell del terminal");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.terminal_shell)
+                                    .desired_width(300.0)
+                                    .hint_text("automática ($SHELL)"),
+                            );
+                            ui.end_row();
                         });
+                    ui.label(
+                        egui::RichText::new(
+                            "El shell del terminal se aplica al reiniciarlo (botón Reiniciar en el panel).",
+                        )
+                        .size(UI_LABEL)
+                        .color(egui::Color32::from_rgb(130, 138, 150)),
+                    );
                     ui.add_space(8.0);
                     ui.checkbox(&mut self.config.autosave, "Guardar automáticamente");
                     if self.config.autosave {
@@ -3898,6 +3941,7 @@ impl eframe::App for CodetApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.terminal.shutdown();
         self.save_session();
     }
 }

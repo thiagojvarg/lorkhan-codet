@@ -22,6 +22,8 @@ pub struct Config {
     pub keybindings: EditorKeybindings,
     pub snippets: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub run_command: String,
+    /// Vacío = usar `$SHELL` (o `COMSPEC` en Windows).
+    pub terminal_shell: String,
     pub lsp: LspConfig,
 }
 
@@ -92,6 +94,7 @@ impl Default for Config {
             keybindings: EditorKeybindings::default(),
             snippets: Default::default(),
             run_command: String::new(),
+            terminal_shell: String::new(),
             lsp: LspConfig::default(),
         }
     }
