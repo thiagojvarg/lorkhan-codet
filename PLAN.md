@@ -41,7 +41,9 @@
       configuración, shell, estado LSP, botón copiar)
 - [ ] Telemetría opt-in / reporte de errores remoto (decisión: por ahora solo local, sin envíos;
       si se agrega, debe ser opt-in explícito y documentado en política de privacidad)
-- [ ] Manejo de errores de permisos/symlinks/workspaces grandes
+- [x] Manejo de errores de permisos/symlinks: el explorador y la búsqueda siguen directorios
+      enlazados sin ciclos, ignoran symlinks rotos y toleran directorios ilegibles.
+      Pendiente: límites/performance en workspaces muy grandes (hoy tope de profundidad 8/iteración).
 - [ ] Benchmarks con umbrales, fuzzing parser/LSP, E2E básicos
 
 ### Fase 3 — Distribución y releases (AL FINAL)

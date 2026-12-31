@@ -17,6 +17,7 @@ Todos los cambios notables de Lorkhan Codet se documentan en este archivo.
 - El cliente LSP limita el tamaño de las cabeceras y de los mensajes entrantes, y rechaza `Content-Length` inválidos o desproporcionados.
 - Los archivos temporales privados se crean directamente con permisos `0600` en Unix y la escritura atómica ya no elimina el destino antes de renombrar en Windows.
 - La lista de archivos del proyecto conserva nombres no UTF-8 en Unix.
+- El explorador y el listado recursivo siguen directorios enlazados (symlinks) sin entrar en ciclos, ignoran enlaces rotos y omiten directorios ilegibles.
 - La versión mínima de Rust se actualizó a 1.90 (requerida por dependencias transitivas) y la CI la verifica explícitamente.
 
 ## [0.1.0-beta.1] - 2026-12-21
