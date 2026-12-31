@@ -24,6 +24,8 @@ pub struct Config {
     pub run_command: String,
     /// Vacío = usar `$SHELL` (o `COMSPEC` en Windows).
     pub terminal_shell: String,
+    /// Idioma de la interfaz: "es" o "en".
+    pub language: String,
     pub lsp: LspConfig,
 }
 
@@ -95,6 +97,7 @@ impl Default for Config {
             snippets: Default::default(),
             run_command: String::new(),
             terminal_shell: String::new(),
+            language: String::new(),
             lsp: LspConfig::default(),
         }
     }

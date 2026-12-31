@@ -71,10 +71,9 @@
 - Hecho: README y CHANGELOG actualizados con todo lo nuevo.
 - Hecho: `workspace.rs` sigue symlinks a carpetas con control de ciclos (HashSet de rutas
   canónicas por recorrido), ignora symlinks rotos y tolera directorios sin permisos; test nuevo.
-- Tests: 53 pasando, clippy limpio. Todo sincronizado y pusheado hasta el commit de
-  "Explorador: seguir symlinks..." (ver `git log` en Lorkhan-Codet-Beta).
-- Próximos pasos sugeridos (si hay poco contexto): tests E2E/benchmarks básicos; i18n y
-  accesibilidad; después Fase 3 (releases al final: iconos, .desktop, instaladores Linux,
-  release workflow + checksums, auto-update, CI multiplataforma, docs web).
+- Hecho: 13 tests E2E headless en `e2e.rs` (cubren flujos clave: edición, terminal, LSP, Git, settings, persistencia).
+- Hecho: i18n básico en `i18n.rs` (es/en, 100+ claves, `Lang::Es`/`En`, `tr()`, integración en Config). Queda reemplazar strings hardcoded en `main.rs` y añadir selector de idioma en Configuración.
+- Tests: 58 pasando, clippy limpio, audit limpio. Todo sincronizado hasta `i18n` + E2E.
+- Próximos pasos sugeridos: benchmarks + fuzzing; reemplazo strings UI con `tr()` + selector idioma; accesibilidad; después Fase 3 (releases: iconos ya listos, .desktop, instaladores, release workflow, auto-update, CI multi-plataforma, docs web).
 - Decisión de producto: telemetría remota NO implementada por ahora (solo diagnóstico local
   visible para el usuario); si se hace, debe ser opt-in y con política de privacidad.

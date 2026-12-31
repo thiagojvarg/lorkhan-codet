@@ -1,7 +1,9 @@
 mod config;
 mod diagnostics;
+mod e2e;
 mod editor_features;
 mod fs_utils;
+mod i18n;
 mod lsp;
 mod recovery;
 mod session;
@@ -16,6 +18,7 @@ use core_editor::{
 };
 use eframe::egui;
 use fs_utils::write_atomic;
+use i18n::Lang;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use session::SessionData;
 use std::collections::HashSet;
@@ -333,7 +336,7 @@ fn detect_language(path: &Path) -> String {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelTab {
     Terminal,
     Output,
@@ -431,6 +434,7 @@ struct CodetApp {
     about_copied: bool,
     show_beta_notice: bool,
     beta_notice_dismissed: bool,
+    lang: Lang,
     // file watcher
     watcher: Option<RecommendedWatcher>,
     watch_rx: Option<Receiver<notify::Result<notify::Event>>>,
@@ -446,8 +450,10 @@ impl CodetApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (config, config_error) = Config::load_with_error();
         apply_theme(&cc.egui_ctx, &config);
+        let lang = Lang::from_str(&config.language);
 
         let mut app = Self::empty(config);
+        app.lang = lang;
         app.config_error = config_error;
         if let Some(message) = &app.config_error {
             app.status = message.clone();
@@ -561,6 +567,7 @@ impl CodetApp {
             about_copied: false,
             show_beta_notice: false,
             beta_notice_dismissed: false,
+            lang: Lang::Es,
             watcher: None,
             watch_rx: None,
             last_autosave: Instant::now(),
