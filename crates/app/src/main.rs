@@ -75,6 +75,29 @@ fn main() -> eframe::Result<()> {
 }
 
 /// Separa argumentos de rutas: ignora flags desconocidas y normaliza a absolutas.
+/// Verifica si el ejecutable configurado para un servidor LSP está en PATH.
+fn lsp_command_available(command: &str) -> Option<String> {
+    let (program, _) = lsp::split_command(command);
+    lsp::resolve_program(&program).map(|_| program)
+}
+
+/// Muestra un indicador de disponibilidad del servidor LSP.
+fn lsp_availability_badge(ui: &mut egui::Ui, command: &str) {
+    if lsp_command_available(command).is_some() {
+        ui.label(
+            egui::RichText::new("disponible")
+                .size(11.0)
+                .color(theme::palette::SUCCESS),
+        );
+    } else {
+        ui.label(
+            egui::RichText::new("no encontrado")
+                .size(11.0)
+                .color(theme::palette::WARNING),
+        );
+    }
+}
+
 fn parse_startup_paths(args: Vec<std::ffi::OsString>) -> Vec<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     args.into_iter()
@@ -340,6 +363,7 @@ struct BackgroundState {
     scan_rx: Option<Receiver<(Vec<FileEntry>, Vec<PathBuf>)>>,
     git_rx: Option<Receiver<String>>,
     search_rx: Option<Receiver<(SearchResults, String)>>,
+    git_action_rx: Option<Receiver<std::result::Result<String, String>>>,
     run_rx: Option<Receiver<CommandResult>>,
     format_rx: Option<FormatJob>,
 }
@@ -393,6 +417,8 @@ struct CodetApp {
     terminal: terminal::TerminalState,
     output_text: String,
     git_output: String,
+    git_commit_message: String,
+    git_action_message: String,
     // global search
     global_search_query: String,
     global_search_results: Vec<(PathBuf, usize, String)>,
@@ -521,6 +547,8 @@ impl CodetApp {
             terminal: terminal::TerminalState::default(),
             output_text: String::new(),
             git_output: String::new(),
+            git_commit_message: String::new(),
+            git_action_message: String::new(),
             global_search_query: String::new(),
             global_search_results: Vec::new(),
             global_search_status: String::new(),
@@ -908,6 +936,61 @@ impl CodetApp {
         self.background.git_rx = Some(rx);
     }
 
+    /// Ejecuta un comando de Git en segundo plano sobre el workspace actual.
+    fn run_git_action(&mut self, args: Vec<String>, success_prefix: &str) {
+        let Some(root) = self.workspace_root.clone() else {
+            self.status = "Abrí una carpeta para usar Git".into();
+            return;
+        };
+        if self.background.git_action_rx.is_some() {
+            self.status = "Esperá a que termine la operación de Git anterior".into();
+            return;
+        }
+        let (tx, rx) = channel();
+        let prefix = success_prefix.to_string();
+        std::thread::spawn(move || {
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .output();
+            let result = match output {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let detail = stdout.trim();
+                    Ok(if detail.is_empty() {
+                        prefix
+                    } else {
+                        format!("{prefix}: {detail}")
+                    })
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let detail = format!("{} {}", stderr.trim(), stdout.trim());
+                    Err(format!("{} ({})", detail.trim(), out.status))
+                }
+                Err(error) => Err(format!("No se pudo ejecutar git: {error}")),
+            };
+            let _ = tx.send(result);
+        });
+        self.background.git_action_rx = Some(rx);
+        self.status = "Ejecutando operación de Git…".into();
+    }
+
+    fn git_commit(&mut self) {
+        let message = self.git_commit_message.trim().to_string();
+        if message.is_empty() {
+            self.status = "Escribí un mensaje de commit".into();
+            self.git_action_message = "Escribí un mensaje de commit antes de confirmar.".into();
+            return;
+        }
+        self.git_commit_message.clear();
+        self.run_git_action(
+            vec!["commit".to_string(), "-m".to_string(), message],
+            "Commit realizado",
+        );
+    }
+
     fn run_project_command(&mut self) {
         let cmd = self.config.run_command.trim().to_string();
         let cmd = if cmd.is_empty() {
@@ -1025,6 +1108,26 @@ impl CodetApp {
                     self.global_search_status = status;
                 }
                 Err(TryRecvError::Empty) => self.background.search_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.background.git_action_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    match result {
+                        Ok(message) => {
+                            self.git_action_message = message.clone();
+                            self.status = message;
+                        }
+                        Err(error) => {
+                            self.git_action_message = format!("Error de Git: {error}");
+                            self.status =
+                                "Git: la operación falló (ver panel Control de versiones)".into();
+                        }
+                    }
+                    self.refresh_git_status();
+                }
+                Err(TryRecvError::Empty) => self.background.git_action_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {}
             }
         }
@@ -2175,6 +2278,8 @@ impl CodetApp {
                             if ui.small_button("Actualizar").clicked() { self.lsp.poll(); }
                         });
                         ui.add_space(4.0);
+                        ui.label(egui::RichText::new(&self.lsp.status).size(UI_META).color(egui::Color32::from_rgb(146, 153, 166)));
+                        ui.add_space(4.0);
                         let mut items = self.lsp.all_diagnostics();
                         items.sort_by(|a,b| a.0.cmp(&b.0).then(a.1.line.cmp(&b.1.line)));
                         if items.is_empty() {
@@ -2431,6 +2536,29 @@ impl CodetApp {
                                     if ui.small_button("Actualizar").clicked() { self.refresh_git_status(); }
                                 });
                             });
+                            ui.add_space(6.0);
+                            let git_busy = self.background.git_action_rx.is_some();
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(!git_busy, egui::Button::new("Preparar todo")).on_hover_text("git add -A").clicked() {
+                                    self.run_git_action(vec!["add".into(), "-A".into()], "Archivos preparados");
+                                }
+                                if ui.add_enabled(!git_busy, egui::Button::new("Quitar stage")).on_hover_text("git reset (sin borrar cambios)").clicked() {
+                                    self.run_git_action(vec!["reset".into()], "Stage vaciado");
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.git_commit_message)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Mensaje de commit…"),
+                            );
+                            if ui.add_enabled(!git_busy && !self.git_commit_message.trim().is_empty(), egui::Button::new("Commit")).clicked() {
+                                self.git_commit();
+                            }
+                            if !self.git_action_message.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new(&self.git_action_message).size(UI_META).color(theme::palette::TEXT_SECONDARY));
+                            }
                             ui.add_space(8.0);
                             egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
                                 ui.add(egui::TextEdit::multiline(&mut self.git_output)
@@ -2445,15 +2573,33 @@ impl CodetApp {
                             ui.label(egui::RichText::new("LENGUAJES INTEGRADOS").size(UI_CAPTION).strong().color(theme::palette::TEXT_MUTED));
                             ui.add_space(6.0);
                             egui::ScrollArea::vertical().id_salt("languages").show(ui, |ui| {
-                                for (name, extension, lsp) in [
-                                    ("HTML", "html", true), ("CSS", "css", true),
-                                    ("JavaScript", "js", true), ("TypeScript", "ts", true),
-                                    ("Rust", "rs", true), ("Python", "py", true),
-                                    ("C", "c", true), ("C++", "cpp", true), ("Go", "go", true),
-                                    ("JSON", "json", true), ("YAML", "yaml", true),
-                                    ("TOML", "toml", false), ("Bash", "sh", false),
+                                for (name, extension, lang) in [
+                                    ("HTML", "html", "html"), ("CSS", "css", "css"),
+                                    ("JavaScript", "js", "javascript"), ("TypeScript", "ts", "typescript"),
+                                    ("Rust", "rs", "rust"), ("Python", "py", "python"),
+                                    ("C", "c", "c"), ("C++", "cpp", "cpp"), ("Go", "go", "go"),
+                                    ("JSON", "json", "json"), ("YAML", "yaml", "yaml"),
+                                    ("TOML", "toml", ""), ("Bash", "sh", ""),
                                 ] {
                                     let (icon, color) = file_icon(Path::new(extension).with_extension(extension).as_path());
+                                    let lsp_cmd = if lang.is_empty() {
+                                        None
+                                    } else {
+                                        lsp::LspManager::server_command(lang, &self.config)
+                                            .map(|(command, _)| command)
+                                    };
+                                    let available_program = lsp_cmd.as_deref().and_then(lsp_command_available);
+                                    let (detail, detail_color) = match (&lsp_cmd, &available_program) {
+                                        (None, _) => ("Sintaxis".to_string(), theme::palette::TEXT_MUTED),
+                                        (Some(_), Some(program)) => (
+                                            format!("Sintaxis · LSP disponible ({program})"),
+                                            theme::palette::SUCCESS,
+                                        ),
+                                        (Some(command), None) => (
+                                            format!("Sintaxis · LSP no encontrado ({command})"),
+                                            theme::palette::WARNING,
+                                        ),
+                                    };
                                     egui::Frame::new().fill(theme::palette::BG_TERTIARY).corner_radius(5)
                                         .inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
@@ -2462,8 +2608,11 @@ impl CodetApp {
                                             draw_icon(ui, rect.shrink(2.0), icon, color);
                                             ui.vertical(|ui| {
                                                 ui.label(egui::RichText::new(name).size(UI_LABEL).color(theme::palette::TEXT_PRIMARY));
-                                                ui.label(egui::RichText::new(if lsp { "Sintaxis · LSP opcional" } else { "Sintaxis" })
-                                                    .size(UI_META).color(theme::palette::TEXT_MUTED));
+                                                let detail_response = ui.label(egui::RichText::new(&detail)
+                                                    .size(UI_META).color(detail_color));
+                                                if lsp_cmd.is_some() && available_program.is_none() {
+                                                    detail_response.on_hover_text(lsp::install_hint(lang));
+                                                }
                                             });
                                         });
                                     });
@@ -3556,48 +3705,28 @@ impl CodetApp {
                         .num_columns(2)
                         .spacing([20.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label("Rust (rust-analyzer)");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.lsp.rust_analyzer)
-                                    .desired_width(280.0),
-                            );
-                            ui.end_row();
-                            ui.label("TS/JS");
-                            ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.config.lsp.typescript_language_server,
-                                )
-                                .desired_width(280.0),
-                            );
-                            ui.end_row();
-                            ui.label("Python (pylsp)");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.lsp.pylsp)
-                                    .desired_width(280.0),
-                            );
-                            ui.end_row();
-                            ui.label("Go (gopls)");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.lsp.gopls)
-                                    .desired_width(280.0),
-                            );
-                            ui.end_row();
-                            ui.label("C/C++ (clangd)");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.lsp.clangd)
-                                    .desired_width(280.0),
-                            );
-                            ui.end_row();
-                            for (label, command) in [
-                                ("HTML", &mut self.config.lsp.html_language_server),
-                                ("CSS", &mut self.config.lsp.css_language_server),
-                                ("JSON", &mut self.config.lsp.json_language_server),
-                                ("YAML", &mut self.config.lsp.yaml_language_server),
-                            ] {
+                            let lsp_cfg = &mut self.config.lsp;
+                            let row = |ui: &mut egui::Ui, label: &str, command: &mut String| {
                                 ui.label(label);
-                                ui.add(egui::TextEdit::singleline(command).desired_width(280.0));
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(command).desired_width(280.0));
+                                    lsp_availability_badge(ui, command);
+                                });
                                 ui.end_row();
-                            }
+                            };
+                            row(ui, "Rust (rust-analyzer)", &mut lsp_cfg.rust_analyzer);
+                            row(
+                                ui,
+                                "TS/JS",
+                                &mut lsp_cfg.typescript_language_server,
+                            );
+                            row(ui, "Python (pylsp)", &mut lsp_cfg.pylsp);
+                            row(ui, "Go (gopls)", &mut lsp_cfg.gopls);
+                            row(ui, "C/C++ (clangd)", &mut lsp_cfg.clangd);
+                            row(ui, "HTML", &mut lsp_cfg.html_language_server);
+                            row(ui, "CSS", &mut lsp_cfg.css_language_server);
+                            row(ui, "JSON", &mut lsp_cfg.json_language_server);
+                            row(ui, "YAML", &mut lsp_cfg.yaml_language_server);
                         });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -4878,6 +5007,14 @@ mod ui_tests {
         assert!(!watcher_path_relevant(Path::new(
             "/ws/src/.main.rs.12.3.tmp"
         )));
+    }
+
+    #[test]
+    fn empty_commit_message_is_rejected_before_git_runs() {
+        let mut app = CodetApp::empty(Config::default());
+        app.git_commit();
+        assert!(app.background.git_action_rx.is_none());
+        assert!(app.status.contains("mensaje de commit"));
     }
 
     #[test]

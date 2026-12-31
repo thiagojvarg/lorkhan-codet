@@ -27,9 +27,10 @@
       `--help`, `--version`) y drag & drop de archivos/carpetas
 - [x] Terminal PTY real (portable-pty + vt100): shell interactiva, Ctrl+C, resize, colores,
       scrollback, cwd del workspace, reiniciar/limpiar, config de shell (`terminal_shell`)
-- [ ] LSP sin fricción: detección automática de servidores en PATH, estado visible en
-      panel Lenguajes, diagnóstico claro cuando falta el servidor
-- [ ] Git operativo básico: stage all / unstage / commit con mensaje desde el panel Git
+- [x] LSP sin fricción: resolución de comandos en PATH, estado visible en panel Lenguajes
+      y Configuración, mensaje claro + instrucciones de instalación cuando falta el servidor
+- [x] Git operativo básico: preparar todo (stage), quitar stage y commit con mensaje desde
+      el panel Git (en segundo plano)
 - [ ] Pulido de escritorio: i18n es/en (si alcanza), settings del terminal, accesibilidad básica
 - [ ] Tests nuevos + README/CHANGELOG actualizados
 - [ ] Sincronizar con carpeta hija, commit y push
@@ -49,4 +50,14 @@
 - [ ] Web/landing, documentación de usuario, guía de migración, política de privacidad
 
 ## Bitácora / handoff
-- (fecha) Inicio: creado PLAN.md. Próximo paso: CLI args + drag & drop, luego terminal PTY.
+- Inicio: creado PLAN.md. Rediseño UI y `examples/` pendientes commiteados y pusheados en el repo
+  hijo (`d8370cc`, `6ce2514`).
+- Hecho: CLI args (`codet [ARCHIVO|CARPETA]`, `--help`, `--version`) + drag & drop en `main.rs`.
+- Hecho: terminal PTY real en `crates/app/src/terminal.rs` (nuevas deps `portable-pty 0.9`,
+  `vt100 0.18`). Tests: 47 pasando, clippy limpio. Pendiente de sincronizar al repo hijo.
+- Hecho: LSP con resolución en PATH, badges disponible/no encontrado en panel Lenguajes y
+  Configuración, hints de instalación y estado en panel Problemas (`lsp.rs`, `main.rs`).
+- Hecho: Git básico en panel Control de versiones: Preparar todo, Quitar stage, Commit con
+  mensaje, feedback de error/éxito y refresh de estado.
+- Tests: 50 pasando. Próximo paso: pulir UX (atajo/estado terminal, settings, README/CHANGELOG)
+  y luego Fase 2 (diagnóstico/crash logs) o seguir con mejoras de producto.

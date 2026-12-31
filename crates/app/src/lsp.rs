@@ -186,10 +186,29 @@ impl LspManager {
                 old.client.shutdown();
             }
         }
-        let Some((cmd, args)) = Self::server_command(lang, config) else {
+        let Some((cmd, base_args)) = Self::server_command(lang, config) else {
             return Err(anyhow!("no LSP configured for {lang}"));
         };
-        let client = LspClient::start(&cmd, &args)?;
+        let (program, mut args) = split_command(&cmd);
+        let Some(resolved) = resolve_program(&program) else {
+            let hint = install_hint(lang);
+            self.status = format!(
+                "LSP no disponible para {}: no se encontró '{program}' en PATH. {hint}",
+                language_label(lang)
+            );
+            return Err(anyhow!("no se encontró '{program}' en PATH. {hint}"));
+        };
+        args.extend(base_args);
+        let client = match LspClient::start(&resolved.to_string_lossy(), &args) {
+            Ok(client) => client,
+            Err(error) => {
+                self.status = format!(
+                    "No se pudo iniciar LSP para {}: {error}",
+                    language_label(lang)
+                );
+                return Err(error);
+            }
+        };
         let root_uri = path_to_uri(root);
         let init_params = json!({
             "processId": std::process::id(),
@@ -223,7 +242,7 @@ impl LspManager {
                 open_docs: HashMap::new(),
             },
         );
-        self.status = format!("LSP iniciado: {cmd} ({lang})");
+        self.status = format!("LSP iniciado: {program} ({})", language_label(lang));
         Ok(())
     }
 
@@ -844,6 +863,108 @@ fn parse_location(v: &Value) -> Option<LspLocation> {
     })
 }
 
+/// Separa un comando configurado en programa y argumentos (split simple por espacios).
+pub fn split_command(command: &str) -> (String, Vec<String>) {
+    let mut parts = command.split_whitespace();
+    let program = parts.next().unwrap_or_default().to_string();
+    let args = parts.map(str::to_string).collect();
+    (program, args)
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Busca un ejecutable en PATH (o verifica una ruta explícita).
+pub fn resolve_program(program: &str) -> Option<PathBuf> {
+    let program = program.trim().trim_matches('"');
+    if program.is_empty() {
+        return None;
+    }
+    let path = Path::new(program);
+    if program.contains('/') || (cfg!(windows) && program.contains('\\')) {
+        return is_executable(path).then(|| path.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let extensions: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+            .split(';')
+            .map(|e| e.to_ascii_lowercase())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(program);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+        if cfg!(windows) {
+            for ext in &extensions {
+                let mut name = program.to_string();
+                name.push_str(ext);
+                let candidate = dir.join(name);
+                if is_executable(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Etiqueta legible del lenguaje para mensajes de LSP.
+pub fn language_label(lang: &str) -> &'static str {
+    match lang {
+        "rust" => "Rust",
+        "javascript" => "JavaScript",
+        "typescript" => "TypeScript",
+        "tsx" => "TSX",
+        "python" => "Python",
+        "go" => "Go",
+        "c" => "C",
+        "cpp" => "C++",
+        "html" => "HTML",
+        "css" => "CSS",
+        "json" => "JSON",
+        "yaml" => "YAML",
+        _ => "Lenguaje",
+    }
+}
+
+/// Instrucciones breves para instalar el servidor LSP de cada lenguaje.
+pub fn install_hint(lang: &str) -> &'static str {
+    match lang {
+        "rust" => {
+            "Instalá rust-analyzer (p. ej. `rustup component add rust-analyzer`) y verificá que esté en el PATH."
+        }
+        "javascript" | "typescript" | "tsx" => {
+            "Instalá Node.js y ejecutá `npm install -g typescript typescript-language-server`."
+        }
+        "python" => "Instalá `pip install python-lsp-server` (comando pylsp).",
+        "go" => "Instalá gopls con `go install golang.org/x/tools/gopls@latest`.",
+        "c" | "cpp" => "Instalá clangd desde el gestor de paquetes de tu sistema o LLVM.",
+        "html" | "css" | "json" => "Instalá `npm install -g vscode-langservers-extracted`.",
+        "yaml" => "Instalá `npm install -g yaml-language-server`.",
+        _ => "Configurá el comando del servidor LSP en Configuración.",
+    }
+}
+
 pub fn path_to_uri(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     let mut encoded = String::with_capacity(raw.len());
@@ -899,6 +1020,28 @@ pub fn uri_to_path(uri: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_command_and_resolves_paths() {
+        let (program, args) = split_command("typescript-language-server --stdio");
+        assert_eq!(program, "typescript-language-server");
+        assert_eq!(args, vec!["--stdio"]);
+        assert!(resolve_program("comando-que-no-existe-codet-xyz").is_none());
+        assert!(resolve_program("").is_none());
+        #[cfg(unix)]
+        {
+            assert!(resolve_program("sh").is_some());
+            assert!(resolve_program("/bin/sh").is_some());
+        }
+    }
+
+    #[test]
+    fn install_hints_are_specific() {
+        assert!(install_hint("rust").contains("rust-analyzer"));
+        assert!(install_hint("python").contains("pylsp"));
+        assert!(install_hint("go").contains("gopls"));
+        assert_eq!(language_label("typescript"), "TypeScript");
+    }
 
     #[test]
     fn uri_roundtrips_spaces_unicode_and_reserved_chars() {
