@@ -31,13 +31,16 @@
       y Configuración, mensaje claro + instrucciones de instalación cuando falta el servidor
 - [x] Git operativo básico: preparar todo (stage), quitar stage y commit con mensaje desde
       el panel Git (en segundo plano)
-- [ ] Pulido de escritorio: i18n es/en (si alcanza), settings del terminal, accesibilidad básica
-- [ ] Tests nuevos + README/CHANGELOG actualizados
-- [ ] Sincronizar con carpeta hija, commit y push
+- [x] Pulido de escritorio (parcial): atajo `Ctrl+\`` para terminal, settings de shell,
+      **Ayuda → Acerca de y diagnóstico**. Pendiente: i18n es/en y accesibilidad.
+- [x] Tests nuevos + README/CHANGELOG actualizados
+- [x] Sincronizar con carpeta hija, commit y push (hasta `69db611` + siguiente commit de diagnóstico)
 
 ### Fase 2 — Confianza y diagnóstico
-- [ ] Logs de crash/diagnóstico local + panel de estado (versión, OS, configuración)
-- [ ] Telemetría opt-in / reporte de errores (decisión + implementación mínima)
+- [x] Registro local de crashes (panic hook) + panel "Acerca de y diagnóstico" (versión, OS,
+      configuración, shell, estado LSP, botón copiar)
+- [ ] Telemetría opt-in / reporte de errores remoto (decisión: por ahora solo local, sin envíos;
+      si se agrega, debe ser opt-in explícito y documentado en política de privacidad)
 - [ ] Manejo de errores de permisos/symlinks/workspaces grandes
 - [ ] Benchmarks con umbrales, fuzzing parser/LSP, E2E básicos
 
@@ -59,5 +62,13 @@
   Configuración, hints de instalación y estado en panel Problemas (`lsp.rs`, `main.rs`).
 - Hecho: Git básico en panel Control de versiones: Preparar todo, Quitar stage, Commit con
   mensaje, feedback de error/éxito y refresh de estado.
-- Tests: 50 pasando. Próximo paso: pulir UX (atajo/estado terminal, settings, README/CHANGELOG)
-  y luego Fase 2 (diagnóstico/crash logs) o seguir con mejoras de producto.
+- Hecho: atajo `Ctrl+\`` para mostrar/ocultar terminal (funciona aun con foco en el shell).
+- Hecho: `diagnostics.rs` con panic hook que escribe crash log local privado con rotación,
+  `collect_diagnostics` y ventana "Acerca de y diagnóstico" (copiar diagnóstico).
+- Hecho: README y CHANGELOG actualizados con todo lo nuevo.
+- Tests: 52 pasando, clippy limpio. Pendiente sincronizar este bloque al repo hijo.
+- Próximos pasos sugeridos (si hay poco contexto): commitear/pushear; luego manejo de
+  permisos/symlinks y tests E2E; después Fase 3 (releases al final: iconos, .desktop,
+  instaladores Linux, release workflow + checksums, auto-update, CI multiplataforma, docs web).
+- Decisión de producto: telemetría remota NO implementada por ahora (solo diagnóstico local
+  visible para el usuario); si se hace, debe ser opt-in y con política de privacidad.

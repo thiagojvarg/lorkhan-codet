@@ -9,13 +9,15 @@ Lorkhan Codet reúne un editor con resaltado de sintaxis, explorador de archivos
 
 ## Qué podés hacer
 
-- Abrir carpetas y archivos, trabajar con pestañas y dividir el editor en dos paneles.
+- Abrir carpetas y archivos (también con `codet archivo` / `codet carpeta` o arrastrándolos a la ventana), trabajar con pestañas y dividir el editor en dos paneles.
 - Editar con múltiples selecciones, plegar bloques e insertar plantillas con Tab.
 - Buscar y reemplazar texto y abrir archivos rápidamente con `Ctrl+P`.
-- Consultar el estado de Git y ejecutar comandos desde el panel inferior.
+- Usar una terminal integrada real (PTY): shell interactiva, colores, `Ctrl+C`, redimensionado y scrollback. Se configura el shell en Configuración (`terminal_shell`) y se alterna con `Ctrl+\``.
+- Consultar el estado de Git, preparar cambios (stage), quitarlos y hacer commits con mensaje desde el panel Control de versiones.
 - Ajustar la fuente, activar el minimapa y configurar atajos.
-- Usar autocompletado, diagnósticos y navegación de símbolos con servidores LSP compatibles.
+- Usar autocompletado, diagnósticos y navegación de símbolos con servidores LSP compatibles; la app detecta si cada servidor está disponible en el `PATH` y muestra instrucciones si falta.
 - Recuperar cambios sin guardar después de un cierre inesperado.
+- Consultar el diagnóstico local (versión, sistema, servidores LSP) y el registro local de crashes desde **Ayuda → Acerca de y diagnóstico**.
 
 El resaltado integrado incluye Rust, JavaScript, TypeScript, TSX, Python, C, C++, Go, HTML, CSS, JSON, TOML, YAML y Bash.
 
@@ -54,7 +56,17 @@ Para trabajar con un proyecto, elegí **Archivo → Abrir carpeta**. Desde el ex
 | `Ctrl+Space` | Solicitar autocompletado |
 | `F12` / `Shift+F12` | Ir a definición / referencias |
 | `Shift+Alt+F` | Formatear con el servidor LSP |
+| `Ctrl+\`` | Mostrar/ocultar la terminal integrada |
 | `Ctrl+S` | Guardar |
+
+Desde la línea de comandos:
+
+```bash
+codet                 # restaura la sesión anterior
+codet ruta/al/archivo # abre uno o más archivos
+codet ruta/a/carpeta  # abre un proyecto
+codet --help          # ayuda
+```
 
 ## Guardado y seguridad de datos
 
@@ -63,22 +75,25 @@ Para trabajar con un proyecto, elegí **Archivo → Abrir carpeta**. Desde el ex
 - Los archivos binarios, mayores a 16 MB o que no son UTF-8 válido se rechazan al abrirlos en lugar de mostrarse vacíos.
 - Los cambios sin guardar se respaldan en un directorio privado de recuperación. En Linux la configuración se guarda en `~/.config/codet/config.toml`; si el archivo existente es inválido, la aplicación avisa y no lo sobrescribe automáticamente.
 - La ventana de confirmación al cerrar una pestaña solo la cierra si el guardado terminó correctamente.
+- Si la aplicación falla por un error interno, se guarda un reporte local en `~/.local/share/codet/crash.log` (con permisos privados y rotación de tamaño). No se envía nada a internet; se puede consultar desde **Ayuda → Acerca de y diagnóstico**.
 
 ## Inteligencia de código
 
-El resaltado funciona sin instalar herramientas adicionales. Para obtener sugerencias, diagnósticos y navegación semántica, instalá el servidor de lenguaje correspondiente y configurá su ejecutable en **Configuración**.
+El resaltado funciona sin instalar herramientas adicionales. Para obtener sugerencias, diagnósticos y navegación semántica, instalá el servidor de lenguaje correspondiente y asegurate de que su ejecutable esté en tu `PATH` (o configurá la ruta en **Configuración**).
+
+En el panel **Lenguajes** y en **Configuración** se muestra si cada servidor está disponible o no encontrado, junto con una pista de instalación (por ejemplo, `rustup component add rust-analyzer`, `npm install -g typescript typescript-language-server`, `pip install python-lsp-server`). En el panel **Problemas** se ve el estado del LSP y el motivo si no pudo iniciarse.
 
 Por ejemplo, para TypeScript podés usar `typescript-language-server --stdio` si está instalado y disponible en tu `PATH`; los comandos de LSP por lenguaje son configurables. Los servidores LSP se inician solo cuando abrís archivos de ese lenguaje dentro de una carpeta de trabajo y se cierran al cambiar de proyecto o salir.
 
 ## Estado de la beta
 
-El panel secundario ofrece edición básica. El plegado y las selecciones múltiples funcionan en el panel principal. La depuración integrada y el sistema de extensiones siguen pendientes. La terminal ejecuta comandos desde un panel inferior, no es una PTY interactiva completa.
+El panel secundario ofrece edición básica. El plegado y las selecciones múltiples funcionan en el panel principal. La terminal integrada es una PTY real (shell interactiva, colores, `Ctrl+C`, resize y scrollback). La depuración integrada, el sistema de extensiones y los instaladores/releases automáticos siguen pendientes. Git se limita a estado/diff, stage, quitar stage y commit; las operaciones avanzadas (ramas, merge, push/pull) todavía se hacen desde la terminal.
 
 ## Desarrollo
 
 El proyecto está organizado como un workspace de Rust.
 
-- `crates/app` contiene la interfaz de escritorio, la configuración y la integración con el sistema.
+- `crates/app` contiene la interfaz de escritorio, la configuración, la terminal PTY (`terminal.rs`), el diagnóstico local (`diagnostics.rs`) y la integración con el sistema.
 - `crates/core_editor` contiene el modelo de texto, el historial de edición y la búsqueda.
 - `crates/syntax` contiene la detección y el análisis de lenguajes con tree-sitter.
 - `crates/lsp_client` contiene el cliente del protocolo LSP.

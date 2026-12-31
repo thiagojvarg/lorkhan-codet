@@ -1,4 +1,5 @@
 mod config;
+mod diagnostics;
 mod editor_features;
 mod fs_utils;
 mod lsp;
@@ -36,6 +37,7 @@ use theme::typography::{
 };
 
 fn main() -> eframe::Result<()> {
+    diagnostics::install_panic_hook();
     env_logger::init();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     for arg in &args {
@@ -425,6 +427,8 @@ struct CodetApp {
     global_search_status: String,
     // run
     show_settings: bool,
+    show_about: bool,
+    about_copied: bool,
     show_beta_notice: bool,
     beta_notice_dismissed: bool,
     // file watcher
@@ -553,6 +557,8 @@ impl CodetApp {
             global_search_results: Vec::new(),
             global_search_status: String::new(),
             show_settings: false,
+            show_about: false,
+            about_copied: false,
             show_beta_notice: false,
             beta_notice_dismissed: false,
             watcher: None,
@@ -1422,6 +1428,23 @@ impl CodetApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context) {
+        // Ctrl+` muestra/oculta la terminal (también funciona con la terminal enfocada).
+        let mut toggle_terminal = false;
+        ctx.input(|i| {
+            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::Backtick) {
+                toggle_terminal = true;
+            }
+        });
+        if toggle_terminal {
+            if self.show_bottom_panel && self.bottom_panel == PanelTab::Terminal {
+                self.show_bottom_panel = false;
+            } else {
+                self.show_bottom_panel = true;
+                self.bottom_panel = PanelTab::Terminal;
+            }
+            self.terminal.blur();
+            return;
+        }
         // Mientras la terminal tenga foco, las teclas van al shell (Ctrl+C, Ctrl+P, etc.).
         if self.terminal.focused {
             return;
@@ -2043,8 +2066,14 @@ impl CodetApp {
                             if ui.checkbox(&mut self.config.minimap, "Minimapa").changed() {
                                 ui.close_menu();
                             }
-                            if ui.button("Terminal / Panel inferior").clicked() {
-                                self.show_bottom_panel = !self.show_bottom_panel;
+                            if ui.button("Terminal / Panel inferior (Ctrl+`)").clicked() {
+                                if self.show_bottom_panel && self.bottom_panel == PanelTab::Terminal {
+                                    self.show_bottom_panel = false;
+                                } else {
+                                    self.show_bottom_panel = true;
+                                    self.bottom_panel = PanelTab::Terminal;
+                                }
+                                self.terminal.blur();
                                 ui.close_menu();
                             }
                             if ui.button("Barra lateral").clicked() {
@@ -2084,6 +2113,18 @@ impl CodetApp {
                             }
                             if ui.button("Code Action").clicked() {
                                 self.request_code_action_at_cursor();
+                                ui.close_menu();
+                            }
+                        },
+                    );
+                    ui.menu_button(
+                        egui::RichText::new("Ayuda")
+                            .size(UI_LABEL)
+                            .color(egui::Color32::from_rgb(188, 196, 206)),
+                        |ui| {
+                            if ui.button("Acerca de y diagnóstico").clicked() {
+                                self.show_about = true;
+                                self.about_copied = false;
                                 ui.close_menu();
                             }
                         },
@@ -3569,6 +3610,70 @@ impl CodetApp {
                 self.save_session();
             }
         }
+        // ventana "Acerca de" / diagnóstico
+        if self.show_about {
+            let diagnostics = diagnostics::collect_diagnostics(&self.config);
+            let mut diagnostics_text = diagnostics.clone();
+            let mut close = false;
+            egui::Window::new("Acerca de Lorkhan Codet")
+                .collapsible(false)
+                .resizable(true)
+                .default_width(580.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Lorkhan Codet {}", env!("CARGO_PKG_VERSION")))
+                            .strong()
+                            .size(UI_HEADING)
+                            .color(theme::palette::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        egui::RichText::new("Editor de código nativo en Rust · Licencia MIT")
+                            .size(UI_LABEL)
+                            .color(theme::palette::TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Diagnóstico local (no se envía nada a ningún servidor):")
+                            .size(UI_LABEL)
+                            .color(theme::palette::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("about_diag_scroll")
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut diagnostics_text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(14)
+                                    .interactive(false),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Copiar diagnóstico").clicked() {
+                            ui.ctx().copy_text(diagnostics);
+                            self.about_copied = true;
+                        }
+                        if self.about_copied {
+                            ui.label(
+                                egui::RichText::new("Copiado al portapapeles")
+                                    .size(UI_LABEL)
+                                    .color(theme::palette::SUCCESS),
+                            );
+                        }
+                        if ui.button("Cerrar").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.show_about = false;
+            }
+        }
+
         // settings window
         if self.show_settings {
             let mut close = false;

@@ -4,6 +4,14 @@ Todos los cambios notables de Lorkhan Codet se documentan en este archivo.
 
 ## [No publicado]
 
+### Agregado
+
+- Terminal integrada real basada en PTY (`portable-pty` + `vt100`): shell interactiva configurable (`terminal_shell`), colores de 256/RGB, cursor, `Ctrl+C`, resize automático, scrollback con rueda y botones Reiniciar/Limpiar. Se muestra/oculta con `Ctrl+\``.
+- Apertura de archivos y carpetas desde la línea de comandos (`codet [ARCHIVO|CARPETA]`, `--help`, `--version`) y arrastrando archivos/carpetas sobre la ventana.
+- LSP: resolución de ejecutables en `PATH`, estado "disponible / no encontrado" en el panel Lenguajes y en Configuración, pistas de instalación por lenguaje y mensajes claros en el panel Problemas cuando falta un servidor.
+- Git: preparar todo (`git add -A`), quitar stage y commit con mensaje desde el panel Control de versiones, en segundo plano y con feedback de éxito/error.
+- Diagnóstico local y registro de crashes en `~/.local/share/codet/crash.log` (permisos privados, rotación de tamaño) accesible desde **Ayuda → Acerca de y diagnóstico**, con botón para copiar el diagnóstico.
+
 ### Endurecido
 
 - El cliente LSP limita el tamaño de las cabeceras y de los mensajes entrantes, y rechaza `Content-Length` inválidos o desproporcionados.
