@@ -47,8 +47,9 @@
 - [ ] Benchmarks con umbrales, fuzzing parser/LSP, E2E básicos
 
 ### Fase 3 — Distribución y releases (AL FINAL)
-- [ ] Icono, `.desktop`, asociación de archivos
-- [ ] Instaladores Linux (.deb/.rpm/AppImage/Flatpak)
+- [x] Icono (`logo.png` 1254×1254), `icon.svg`/`icon-mono.svg`, `codet.desktop`,
+      `codet.appdata.xml`, metadatos deb/rpm/appimage en `Cargo.toml`
+- [ ] Instaladores Linux (.deb/.rpm/AppImage/Flatpak) + workflow de release
 - [ ] Releases automatizados en CI + checksums/firma
 - [ ] Auto-actualización (canal estable/beta)
 - [ ] CI multiplataforma (Windows/macOS) + builds firmados si aplica
@@ -68,9 +69,12 @@
 - Hecho: `diagnostics.rs` con panic hook que escribe crash log local privado con rotación,
   `collect_diagnostics` y ventana "Acerca de y diagnóstico" (copiar diagnóstico).
 - Hecho: README y CHANGELOG actualizados con todo lo nuevo.
-- Tests: 52 pasando, clippy limpio. Pendiente sincronizar este bloque al repo hijo.
-- Próximos pasos sugeridos (si hay poco contexto): commitear/pushear; luego manejo de
-  permisos/symlinks y tests E2E; después Fase 3 (releases al final: iconos, .desktop,
-  instaladores Linux, release workflow + checksums, auto-update, CI multiplataforma, docs web).
+- Hecho: `workspace.rs` sigue symlinks a carpetas con control de ciclos (HashSet de rutas
+  canónicas por recorrido), ignora symlinks rotos y tolera directorios sin permisos; test nuevo.
+- Tests: 53 pasando, clippy limpio. Todo sincronizado y pusheado hasta el commit de
+  "Explorador: seguir symlinks..." (ver `git log` en Lorkhan-Codet-Beta).
+- Próximos pasos sugeridos (si hay poco contexto): tests E2E/benchmarks básicos; i18n y
+  accesibilidad; después Fase 3 (releases al final: iconos, .desktop, instaladores Linux,
+  release workflow + checksums, auto-update, CI multiplataforma, docs web).
 - Decisión de producto: telemetría remota NO implementada por ahora (solo diagnóstico local
   visible para el usuario); si se hace, debe ser opt-in y con política de privacidad.
